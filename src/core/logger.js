@@ -14,7 +14,7 @@ export function getLibraryVersion() {
       if (pkg.version) return pkg.version;
     }
   } catch {}
-  return '3.0.0';
+  return '3.1.0';
 }
 
 function stripAnsi(str) {
@@ -31,27 +31,35 @@ const COLORS = {
   blue: '\x1b[34m',
   magenta: '\x1b[35m',
   cyan: '\x1b[36m',
-  white: '\x1b[37m',
+  white: '\x1b[97m',
   gray: '\x1b[90m',
-  bgRed: '\x1b[41m',
-  bgGreen: '\x1b[42m',
-  bgYellow: '\x1b[43m',
-  bgBlue: '\x1b[44m',
-  bgCyan: '\x1b[46m',
+
+  // High-contrast solid background badges with bright white bold foreground text.
+  badgeGreen: '\x1b[48;5;28;97;1m',
+  badgeRed: '\x1b[48;5;160;97;1m',
+  badgeAmber: '\x1b[48;5;166;97;1m',
+  badgeBlue: '\x1b[48;5;25;97;1m',
+  badgeCyan: '\x1b[48;5;30;97;1m',
+  badgePurple: '\x1b[48;5;61;97;1m',
+  badgeMagenta: '\x1b[48;5;126;97;1m',
+  badgeTeal: '\x1b[48;5;29;97;1m',
+  badgeSlate: '\x1b[48;5;240;97;1m',
+  badgeDark: '\x1b[48;5;236;97;1m',
 };
 
-const TAG_COLORS = {
-  'SISTEM': `${COLORS.cyan}[ SISTEM ]${COLORS.reset}`,
-  'WATCHDOG': `${COLORS.yellow}[WATCHDOG]${COLORS.reset}`,
-  'NET': `${COLORS.blue}[  NET   ]${COLORS.reset}`,
-  'AUTH': `${COLORS.green}[  AUTH  ]${COLORS.reset}`,
-  'MSG': `${COLORS.magenta}[  MSG   ]${COLORS.reset}`,
-  'GROUP': `${COLORS.cyan}[ GROUP  ]${COLORS.reset}`,
-  'LIMIT': `${COLORS.yellow}[ LIMIT  ]${COLORS.reset}`,
-  'ERROR': `${COLORS.red}${COLORS.bold}[ ERROR  ]${COLORS.reset}`,
-  'SUCCESS': `${COLORS.green}${COLORS.bold}[SUCCESS ]${COLORS.reset}`,
-  'WARN': `${COLORS.yellow}${COLORS.bold}[  WARN  ]${COLORS.reset}`,
-  'DEBUG': `${COLORS.gray}[ DEBUG  ]${COLORS.reset}`,
+const TAG_BADGES = {
+  SISTEM: { bg: COLORS.badgeCyan, text: COLORS.cyan },
+  WATCHDOG: { bg: COLORS.badgeAmber, text: COLORS.yellow },
+  NET: { bg: COLORS.badgeBlue, text: COLORS.blue },
+  AUTH: { bg: COLORS.badgePurple, text: COLORS.magenta },
+  MSG: { bg: COLORS.badgeMagenta, text: COLORS.magenta },
+  MEDIA: { bg: COLORS.badgeTeal, text: COLORS.cyan },
+  GROUP: { bg: COLORS.badgeTeal, text: COLORS.green },
+  LIMIT: { bg: COLORS.badgeAmber, text: COLORS.yellow },
+  ERROR: { bg: COLORS.badgeRed, text: COLORS.red },
+  SUCCESS: { bg: COLORS.badgeGreen, text: COLORS.green },
+  WARN: { bg: COLORS.badgeAmber, text: COLORS.yellow },
+  DEBUG: { bg: COLORS.badgeSlate, text: COLORS.gray },
 };
 
 export class Logger {
@@ -68,12 +76,90 @@ export class Logger {
     const h = pad(now.getHours());
     const m = pad(now.getMinutes());
     const s = pad(now.getSeconds());
-    return `${COLORS.gray}${h}:${m}:${s}${COLORS.reset}`;
+    return `${COLORS.badgeDark} ${h}:${m}:${s} ${COLORS.reset}`;
   }
 
-  formatTag(rawTag) {
+  badge(text, style = 'info') {
+    const palette = {
+      success: COLORS.badgeGreen,
+      error: COLORS.badgeRed,
+      warn: COLORS.badgeAmber,
+      info: COLORS.badgeBlue,
+      cyan: COLORS.badgeCyan,
+      purple: COLORS.badgePurple,
+      dark: COLORS.badgeDark,
+    };
+    const bg = palette[style] || COLORS.badgeBlue;
+    return `${bg} ${text} ${COLORS.reset}`;
+  }
+
+  formatTag(rawTag, level = 'info') {
     const upper = String(rawTag || 'SISTEM').toUpperCase().trim();
-    return TAG_COLORS[upper] || `${COLORS.cyan}[ ${upper.padEnd(6, ' ').slice(0, 6)} ]${COLORS.reset}`;
+    const centered = upper.slice(0, 8).padStart(Math.floor((8 + Math.min(upper.length, 8)) / 2), ' ').padEnd(8, ' ');
+
+    if (level === 'error') {
+      return `${COLORS.badgeRed} ${centered} ${COLORS.reset}`;
+    }
+    if (level === 'warn') {
+      return `${COLORS.badgeAmber} ${centered} ${COLORS.reset}`;
+    }
+    if (level === 'success') {
+      return `${COLORS.badgeGreen} ${centered} ${COLORS.reset}`;
+    }
+
+    const cfg = TAG_BADGES[upper] || { bg: COLORS.badgeCyan, text: COLORS.cyan };
+    return `${cfg.bg} ${centered} ${COLORS.reset}`;
+  }
+
+  formatMessage(level, tag, args) {
+    const rawText = args
+      .map((a) => (typeof a === 'string' ? a : a instanceof Error ? a.message : JSON.stringify(a)))
+      .join(' ');
+
+    if (level === 'error') {
+      return `${COLORS.badgeRed} FAIL ${COLORS.reset} ${COLORS.red}${COLORS.bold}${rawText}${COLORS.reset}`;
+    }
+    if (level === 'warn') {
+      return `${COLORS.badgeAmber} WARN ${COLORS.reset} ${COLORS.yellow}${rawText}${COLORS.reset}`;
+    }
+    if (level === 'success' || String(tag).toUpperCase() === 'SUCCESS') {
+      return `${COLORS.badgeGreen} DONE ${COLORS.reset} ${COLORS.green}${COLORS.bold}${rawText}${COLORS.reset}`;
+    }
+    if (level === 'debug') {
+      return `${COLORS.gray}${rawText}${COLORS.reset}`;
+    }
+    return `${COLORS.white}${rawText}${COLORS.reset}`;
+  }
+
+  printBox(title, lines = [], theme = 'info') {
+    if (this.silent) return;
+
+    const themes = {
+      success: { border: COLORS.green, badge: COLORS.badgeGreen },
+      error: { border: COLORS.red, badge: COLORS.badgeRed },
+      warn: { border: COLORS.yellow, badge: COLORS.badgeAmber },
+      info: { border: COLORS.cyan, badge: COLORS.badgeBlue },
+    };
+    const { border, badge } = themes[theme] || themes.info;
+    const rowList = Array.isArray(lines) ? lines : [String(lines)];
+    const contentWidths = rowList.map((r) => stripAnsi(r).length);
+    const titleStr = ` ${String(title || 'INFO').toUpperCase()} `;
+    const width = Math.max(46, titleStr.length + 4, ...contentWidths.map((w) => w + 4));
+
+    const hrTop = `${border}${COLORS.bold}╭${'─'.repeat(width + 2)}╮${COLORS.reset}`;
+    const hrMid = `${border}${COLORS.bold}├${'─'.repeat(width + 2)}┤${COLORS.reset}`;
+    const hrBot = `${border}${COLORS.bold}╰${'─'.repeat(width + 2)}╯${COLORS.reset}`;
+
+    const makeRow = (content) => {
+      const visibleLen = stripAnsi(content).length;
+      const padLen = Math.max(0, width - visibleLen);
+      return `${border}${COLORS.bold}│  ${COLORS.reset}${content}${' '.repeat(padLen)}${border}${COLORS.bold}│${COLORS.reset}`;
+    };
+
+    const headerRow = makeRow(`${badge}${titleStr}${COLORS.reset}`);
+    const bodyRows = rowList.map((line) => makeRow(line));
+
+    console.log(['', hrTop, headerRow, hrMid, ...bodyRows, hrBot, ''].join('\n'));
   }
 
   printBanner(customData = {}) {
@@ -87,7 +173,7 @@ export class Logger {
       fs.existsSync('/data/data/com.termux/files/usr/bin/termux-wake-lock');
     const platform = isTermux ? 'Android (Termux)' : `${process.platform} (${process.arch})`;
 
-    const width = 44;
+    const width = 48;
     const makeRow = (content) => {
       const visibleLen = stripAnsi(content).length;
       const padLen = Math.max(0, width - visibleLen);
@@ -98,16 +184,21 @@ export class Logger {
     const hrMid = `${COLORS.cyan}${COLORS.bold}├${'─'.repeat(width + 2)}┤${COLORS.reset}`;
     const hrBot = `${COLORS.cyan}${COLORS.bold}╰${'─'.repeat(width + 2)}╯${COLORS.reset}`;
 
+    const titleBadge = `${COLORS.badgeBlue} ASAKA - KILOGRAM ${COLORS.reset}`;
+    const versionBadge = `${COLORS.badgeGreen} v${version} ${COLORS.reset}`;
+    const statusBadge = `${COLORS.badgeCyan} BAILEYS V7 ${COLORS.reset}`;
+
     const banner = [
       '',
       hrTop,
-      makeRow(`${COLORS.cyan}${COLORS.bold}ASAKA - KILOGRAM${COLORS.reset}  ${COLORS.yellow}v${version}${COLORS.reset}`),
+      makeRow(`${titleBadge} ${versionBadge} ${statusBadge}`),
       makeRow(`${COLORS.dim}Resilient WhatsApp Multi-Device Framework${COLORS.reset}`),
       hrMid,
-      makeRow(`${COLORS.white}Engine   : ${COLORS.green}Baileys Multi-Device v7${COLORS.reset}`),
-      makeRow(`${COLORS.white}Client   : ${COLORS.yellow}${clientType}${COLORS.reset}`),
-      makeRow(`${COLORS.white}Runtime  : ${COLORS.blue}${runtime}${COLORS.reset}`),
-      makeRow(`${COLORS.white}Platform : ${COLORS.magenta}${platform}${COLORS.reset}`),
+      makeRow(`${COLORS.badgeDark} ENGINE   ${COLORS.reset}  ${COLORS.green}${COLORS.bold}Baileys Multi-Device v7${COLORS.reset}`),
+      makeRow(`${COLORS.badgeDark} CLIENT   ${COLORS.reset}  ${COLORS.yellow}${clientType}${COLORS.reset}`),
+      makeRow(`${COLORS.badgeDark} RUNTIME  ${COLORS.reset}  ${COLORS.cyan}${runtime}${COLORS.reset}`),
+      makeRow(`${COLORS.badgeDark} PLATFORM ${COLORS.reset}  ${COLORS.magenta}${platform}${COLORS.reset}`),
+      makeRow(`${COLORS.badgeDark} LICENSE  ${COLORS.reset}  ${COLORS.white}MIT (Asaka)${COLORS.reset}`),
       hrBot,
       '',
     ].join('\n');
@@ -118,8 +209,9 @@ export class Logger {
   log(level, tag, ...args) {
     if (this.silent || this.level === 'silent') return;
 
-    if (this.customLogger && typeof this.customLogger[level] === 'function') {
-      this.customLogger[level](`[${tag}]`, ...args);
+    const effectiveLevel = level === 'success' ? 'info' : level;
+    if (this.customLogger && typeof this.customLogger[effectiveLevel] === 'function') {
+      this.customLogger[effectiveLevel](`[${tag}]`, ...args);
       return;
     }
 
@@ -128,25 +220,26 @@ export class Logger {
     }
 
     const time = this.getTimestamp();
-    const tagFormatted = this.formatTag(tag);
+    const tagFormatted = this.formatTag(tag, level);
+    const bodyFormatted = this.formatMessage(level, tag, args);
 
     switch (level) {
       case 'error':
-        console.error(`${time} ${tagFormatted}`, ...args);
+        console.error(`${time} ${tagFormatted} ${bodyFormatted}`);
         break;
       case 'warn':
         if (this.level !== 'error') {
-          console.warn(`${time} ${tagFormatted}`, ...args);
+          console.warn(`${time} ${tagFormatted} ${bodyFormatted}`);
         }
         break;
       case 'debug':
         if (this.level === 'debug') {
-          console.debug(`${time} ${tagFormatted}`, ...args);
+          console.debug(`${time} ${tagFormatted} ${bodyFormatted}`);
         }
         break;
       default:
         if (this.level !== 'warn' && this.level !== 'error') {
-          console.log(`${time} ${tagFormatted}`, ...args);
+          console.log(`${time} ${tagFormatted} ${bodyFormatted}`);
         }
         break;
     }
@@ -157,7 +250,7 @@ export class Logger {
   }
 
   success(tag, ...args) {
-    this.log('info', tag || 'SUCCESS', ...args);
+    this.log('success', tag || 'SUCCESS', ...args);
   }
 
   warn(tag, ...args) {
