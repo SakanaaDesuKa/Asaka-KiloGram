@@ -1,6 +1,6 @@
 {
   "name": "asaka-kilogram",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Resilient, Termux-ready WhatsApp multi-device framework built on Baileys v7",
   "main": "index.js",
   "types": "./index.d.ts",

@@ -620,6 +620,52 @@ export class BaileysConnection extends EventEmitter {
     return this.downloadViewOnce(input);
   }
 
+  async compressImage(source, options = {}) {
+    return this.mediaProcessor.compressImage(source, options);
+  }
+
+  async compressVideo(source, options = {}) {
+    return this.mediaProcessor.compressVideo(source, options);
+  }
+
+  async transcodeVideo(source, options = {}) {
+    return this.mediaProcessor.transcodeVideo(source, options);
+  }
+
+  async convertH265ToH264(source, options = {}) {
+    return this.mediaProcessor.convertH265ToH264(source, options);
+  }
+
+  async convertH264ToH265(source, options = {}) {
+    return this.mediaProcessor.convertH264ToH265(source, options);
+  }
+
+  async compressMedia(source, options = {}) {
+    return this.mediaProcessor.compressMedia(source, options);
+  }
+
+  // Accept local paths, URLs, Buffers, or raw Baileys message objects for media inspection.
+  async getMediaInfo(source, options = {}) {
+    if (source && typeof source === 'object' && !Buffer.isBuffer(source) && (source.message || source.key)) {
+      const parsed = parseMessage(source);
+      const buffer = await this.downloadMediaMessage(source);
+      const fileName =
+        options.fileName ||
+        parsed.content?.fileName ||
+        (parsed.type ? `${parsed.type}_${source.key?.id || Date.now()}` : undefined);
+      return this.mediaProcessor.getMediaInfo(buffer, { ...options, fileName });
+    }
+    return this.mediaProcessor.getMediaInfo(source, options);
+  }
+
+  async inspectMedia(source, options = {}) {
+    return this.getMediaInfo(source, options);
+  }
+
+  async probeMedia(source, options = {}) {
+    return this.getMediaInfo(source, options);
+  }
+
   async sendText(jid, text, opts) {
     return this.messageBuilder.sendText(this.sock, jid, text, opts);
   }

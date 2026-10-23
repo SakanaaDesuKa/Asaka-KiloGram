@@ -5,7 +5,7 @@
 **Framework WhatsApp Multi-Device berbasis `@whiskeysockets/baileys` v7**  
 Dirancang untuk stabilitas jangka panjang di lingkungan **Termux (Android)**, **Linux VPS**, **Pterodactyl Panel**, dan **Docker**.
 
-[![Version](https://img.shields.io/badge/version-3.0.0-0f172a?style=flat-square&labelColor=1e293b)](package.json)
+[![Version](https://img.shields.io/badge/version-3.1.0-0f172a?style=flat-square&labelColor=1e293b)](package.json)
 [![Engine](https://img.shields.io/badge/baileys-v7.0.0--rc14-0284c7?style=flat-square&labelColor=1e293b)](https://github.com/WhiskeySockets/Baileys)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square&labelColor=1e293b)](https://nodejs.org)
 [![Platform](https://img.shields.io/badge/platform-Termux%20%7C%20Linux%20%7C%20Docker-4f46e5?style=flat-square&labelColor=1e293b)](#arsitektur--catatan-teknis)
@@ -13,11 +13,11 @@ Dirancang untuk stabilitas jangka panjang di lingkungan **Termux (Android)**, **
 
 [**Instalasi**](#instalasi) &middot;
 [**Koneksi**](#koneksi-akun) &middot;
+[**Ephemeral & ViewOnce**](#penanganan-ephemeral--viewonce) &middot;
+[**Kompresi & Detail Media**](#kompresi--inspeksi-detail-media) &middot;
 [**Pengiriman Pesan**](#pengiriman-pesan) &middot;
 [**Pesan Interaktif**](docs/MESSAGE_BUILDER.md) &middot;
-[**Aksi Chat**](#aksi-pesan--chat) &middot;
 [**Identitas LID/PN**](#resolusi-identitas-lid-dan-pn) &middot;
-[**Grup**](#manajemen-grup) &middot;
 [**Referensi API**](#referensi-method)
 
 </div>
@@ -27,10 +27,11 @@ Dirancang untuk stabilitas jangka panjang di lingkungan **Termux (Android)**, **
 ## Ringkasan Fitur
 
 - **Manajemen Koneksi Tangguh**: Dilengkapi *Watchdog Timer*, *NAT Heartbeat*, filter *transient network error*, serta rekoneksi otomatis berbasis *exponential backoff* dan *jitter*.
+- **Penyederhanaan `ephemeralMessage` & `viewOnceMessage` / `V2`**: Membuka bungkusan pesan bersarang secara otomatis (`unwrapMessage`, `parseMessage`, `extractViewOnce`, `downloadViewOnce`, `sendViewOnce`, `sendEphemeral`).
+- **Kompresi Media & Konversi H.264 / H.265**: Mendukung kompresi foto dan video berdasarkan persentase, opsi mempertahankan resolusi asli (hanya mengecilkan ukuran file) atau mengubah resolusi, serta konversi dua arah antara H.265 (HEVC) dan H.264.
+- **Inspeksi Metadata Media Lengkap (`getMediaInfo`)**: Mengekstrak informasi FPS, rasio aspek (`16:9`, `9:16`, `1:1`), resolusi, durasi, bitrate, codec video/audio, ukuran file, nama file, hingga tanggal pembuatan.
 - **Resolusi Identitas Dua Arah (LID dan PN)**: Menangani konversi nomor telepon (`@s.whatsapp.net`) dan *Linked Identity* (`@lid`) secara otomatis melalui *multi-tier cache* dan *event learning*.
-- **Pemrosesan Media Mandiri**: Konversi video H.265/HEVC ke H.264, *voice note* Ogg/Opus mono, serta pembuatan stiker WebP statis maupun animasi dengan *watermark* tanpa ketergantungan kompilasi C++ (`node-gyp`).
 - **Pesan Interaktif & HTML Webview**: Mendukung komponen `AIRich`, `Button`, `Carousel`, album media (`sendAlbum`), *sticker pack* pihak ketiga (`sendStickerPack`), dan *mini-app* HTML langsung di dalam chat.
-- **Proteksi Rate Limit**: *Sliding window rate limiter* dengan *circuit breaker* otomatis ketika terdeteksi sinyal pembatasan akun (HTTP 463 / *ReachoutTimelock*).
 
 ---
 
@@ -53,7 +54,7 @@ npm install github:SakanaaDesuKa/Asaka-KiloGram
 ### Prasyarat Sistem
 
 - **Node.js**: Versi `20.0.0` atau lebih baru (ES Modules).
-- **FFmpeg & FFprobe**: Tersedia pada `PATH` sistem untuk transcoding media dan pembuatan stiker.
+- **FFmpeg & FFprobe**: Tersedia pada `PATH` sistem untuk transcoding, kompresi media, inspeksi metadata, dan pembuatan stiker.
   - **Termux (Android)**: `pkg install nodejs-lts ffmpeg`
   - **Debian / Ubuntu**: `sudo apt update && sudo apt install -y ffmpeg`
 
@@ -82,7 +83,8 @@ client.on('messages.upsert', async ({ messages }) => {
   if (!m.message || m.key.fromMe) return;
 
   const jid = m.key.remoteJid;
-  const text = m.message.conversation || m.message.extendedTextMessage?.text;
+  // m.parsed otomatis membuka bungkusan ephemeralMessage, viewOnceMessage, dan viewOnceMessageV2
+  const { text, type, isViewOnce, isEphemeral } = m.parsed || client.parseMessage(m);
 
   if (text === '!ping') {
     await client.sendText(jid, 'Pong!');
@@ -100,6 +102,118 @@ const client = new BaileysConnection({
 });
 
 await client.connectWithQR();
+```
+
+---
+
+## Penanganan Ephemeral & ViewOnce
+
+Pesan masuk di WhatsApp sering kali terbungkus di dalam container `ephemeralMessage`, `viewOnceMessage`, `viewOnceMessageV2`, atau `viewOnceMessageV2Extension`. `Asaka-KiloGram` menyederhanakan pembacaan maupun pengirimannya:
+
+```javascript
+import { unwrapMessage, parseMessage, extractViewOnce } from 'asaka-kilogram';
+
+client.on('messages.upsert', async ({ messages }) => {
+  const m = messages[0];
+  if (!m.message) return;
+
+  const jid = m.key.remoteJid;
+
+  // 1. Parsing otomatis (m.parsed juga otomatis tersedia pada setiap event messages.upsert)
+  const info = client.parseMessage(m);
+  // info.type        -> 'imageMessage' | 'videoMessage' | 'conversation' | dll.
+  // info.text        -> teks pesan atau caption media dari lapisan terdalam
+  // info.isEphemeral -> true jika pesan sementara (disappearing message)
+  // info.isViewOnce  -> true jika pesan sekali lihat (viewOnce / viewOnceV2)
+  // info.quoted      -> pesan yang di-reply (sudah di-unwrap otomatis)
+
+  // 2. Membuka dan mengunduh media ViewOnce (baik dari pesan langsung maupun dari reply/quoted)
+  if (info.isViewOnce || info.quoted?.isViewOnce) {
+    const vo = await client.downloadViewOnce(m);
+    // vo.buffer, vo.mediaType, vo.mimetype, vo.caption
+    await client.sendImg(jid, vo.buffer, `ViewOnce terbuka: ${vo.caption}`);
+  }
+
+  // 3. Mengirim pesan ViewOnce (otomatis mendeteksi gambar, video, atau audio)
+  if (info.text === '!vo') {
+    await client.sendViewOnce(jid, './rahasia.jpg', 'Pesan sekali lihat');
+  }
+
+  // 4. Mengirim pesan Ephemeral (otomatis terhapus setelah durasi detik, misal 86400 = 24 jam)
+  if (info.text === '!ephemeral') {
+    await client.sendEphemeral(jid, 'Pesan ini otomatis hilang dalam 24 jam.', 86400);
+  }
+});
+```
+
+---
+
+## Kompresi & Inspeksi Detail Media
+
+### 1. Kompresi Gambar & Video (`compressImage`, `compressVideo`, `compressMedia`)
+
+Mendukung kompresi berdasarkan persentase (`percent`), mempertahankan resolusi asli (`keepResolution: true`), mengubah resolusi (`resolution` atau `scalePercent`), serta konversi codec **H.265 (HEVC) ke H.264** maupun **H.264 ke H.265**.
+
+```javascript
+// A. Kompresi Foto 60% dengan mempertahankan resolusi asli (hanya mengecilkan ukuran file)
+const imgResult = await client.compressImage('./foto_besar.jpg', {
+  percent: 60,
+  keepResolution: true,
+  format: 'jpeg', // 'jpeg' | 'webp' | 'png'
+});
+// imgResult: { buffer, width, height, originalSizeFormatted, compressedSizeFormatted, savedPercent }
+
+// B. Kompresi Foto sekaligus menurunkan skala resolusi menjadi 50%
+const imgScaled = await client.compressImage('./foto_besar.jpg', {
+  percent: 50,
+  keepResolution: false,
+  scalePercent: 50,
+});
+
+// C. Kompresi Video 50% dengan mempertahankan resolusi asli
+const vidKeepRes = await client.compressVideo('./video.mp4', {
+  percent: 50,
+  keepResolution: true,
+  codec: 'h264', // 'h264' | 'h265'
+});
+
+// D. Kompresi Video sekaligus mengubah resolusi ke 720p
+const vid720p = await client.compressVideo('./video_4k.mp4', {
+  percent: 45,
+  resolution: '720p', // '2160p' | '1440p' | '1080p' | '720p' | '480p' | '360p' | '240p'
+});
+
+// E. Konversi Video H.265 (HEVC) ke H.264 dan sebaliknya
+const toH264 = await client.convertH265ToH264('./video_hevc.mp4', { keepResolution: true });
+const toH265 = await client.convertH264ToH265('./video_h264.mp4', { keepResolution: true });
+```
+
+### 2. Cek Detail Informasi Media Lengkap (`getMediaInfo` / `inspectMedia`)
+
+Mengekstrak metadata lengkap dari berkas lokal, `Buffer`, URL, maupun langsung dari objek pesan Baileys `m`:
+
+```javascript
+const meta = await client.getMediaInfo('./video.mp4');
+// Atau langsung dari pesan masuk WhatsApp:
+// const meta = await client.getMediaInfo(m);
+
+console.log({
+  fileName: meta.fileName,               // 'video.mp4'
+  mediaType: meta.mediaType,             // 'video' | 'audio' | 'image'
+  mimeType: meta.mimeType,               // 'video/mp4'
+  sizeFormatted: meta.sizeFormatted,     // '4.25 MB' (meta.sizeBytes untuk angka byte)
+  resolution: meta.resolution,           // '1920x1080' (meta.width, meta.height)
+  aspectRatio: meta.aspectRatio,         // '16:9'
+  fps: meta.fps,                         // 29.97 (meta.fpsFormatted -> '29.97 fps')
+  totalFrames: meta.totalFrames,         // 450
+  durationFormatted: meta.durationFormatted, // '00:15.02' (meta.durationSeconds -> 15.02)
+  bitrateFormatted: meta.bitrateFormatted,   // '2.35 Mbps'
+  videoCodec: meta.videoCodec,           // 'h264' / 'hevc' / 'webp' / 'png'
+  audioCodec: meta.audioCodec,           // 'aac' / 'opus' / 'mp3'
+  sampleRate: meta.sampleRate,           // 48000
+  channels: meta.channels,               // 2 ('stereo')
+  dateFormatted: meta.dateFormatted,     // '2026-10-23 15:10:00 UTC' (meta.createdAt, meta.modifiedAt)
+});
 ```
 
 ---
@@ -351,14 +465,6 @@ await client.acceptGroupInvite('https://chat.whatsapp.com/xxxx');
 
 ---
 
-## Unduh Media Pesan
-
-```javascript
-const buffer = await client.downloadMediaMessage(m);
-```
-
----
-
 ## Referensi Method
 
 | Kategori | Method | Keterangan |
@@ -367,6 +473,18 @@ const buffer = await client.downloadMediaMessage(m);
 | | `connectWithQR(opts)` | Autentikasi sesi menggunakan QR Code di terminal |
 | | `disconnect(reason)` | Menutup koneksi soket dan melepaskan *wake-lock* |
 | | `getSocket()` | Mengambil instance `WASocket` Baileys aktif |
+| **Wrapper & ViewOnce** | `unwrapMessage(m)` | Membuka bungkusan `ephemeralMessage`, `viewOnceMessage`, `viewOnceMessageV2` |
+| | `parseMessage(m)` | Mengekstrak tipe, teks, flag `isViewOnce`/`isEphemeral`, dan *quoted* |
+| | `extractViewOnce(m)` | Mengekstrak struktur pesan *View Once* dari pesan utama atau *quoted* |
+| | `downloadViewOnce(m)` / `readViewOnce(m)` | Mengunduh `Buffer` dan metadata dari pesan *View Once* |
+| | `sendViewOnce(jid, src, caption, opts)` | Mengirim gambar, video, atau audio sebagai pesan *View Once* |
+| | `sendEphemeral(jid, content, expSeconds, opts)` | Mengirim pesan dengan waktu kedaluwarsa (*ephemeral*) |
+| **Tools Media** | `getMediaInfo(src, opts)` / `inspectMedia(src)` | Mengecek FPS, rasio aspek, resolusi, durasi, codec, ukuran, dan tanggal media |
+| | `compressImage(src, opts)` | Mengompres foto berdasarkan persentase dengan opsi pertahankan/ubah resolusi |
+| | `compressVideo(src, opts)` | Mengompres video berdasarkan persentase, resolusi, dan codec H.264/H.265 |
+| | `convertH265ToH264(src, opts)` | Mengonversi video H.265 (HEVC) menjadi H.264 |
+| | `convertH264ToH265(src, opts)` | Mengonversi video H.264 menjadi H.265 (HEVC) |
+| | `compressMedia(src, opts)` | Kompresi otomatis sesuai deteksi tipe gambar atau video |
 | **Pesan & Media** | `sendText(jid, text, opts)` | Mengirim pesan teks |
 | | `sendImg(jid, src, caption, opts)` | Mengirim gambar dari Buffer, path lokal, atau URL |
 | | `sendVideo(jid, src, caption, opts)` | Mengirim video dengan dukungan auto-transcode H.264 |
@@ -381,7 +499,7 @@ const buffer = await client.downloadMediaMessage(m);
 | | `sendPoll(jid, name, options, count, opts)` | Mengirim pesan polling |
 | | `sendContact(jid, contactData, opts)` | Mengirim kartu kontak (vCard) |
 | | `sendStatus(content, statusJidList, opts)` | Mengunggah cerita status WhatsApp |
-| | `downloadMediaMessage(message)` | Mengunduh lampiran media pesan menjadi `Buffer` |
+| | `downloadMediaMessage(message)` | Mengunduh lampiran media pesan menjadi `Buffer` (otomatis *unwrap*) |
 | **Aksi Pesan** | `react(jid, key, emoji)` / `unreact(jid, key)` | Memberikan atau menghapus reaksi pada pesan |
 | | `editMessage(jid, key, content, opts)` | Mengedit pesan teks, media, atau *caption* media |
 | | `deleteMessage(jid, key)` | Menghapus pesan untuk semua orang |
@@ -412,7 +530,7 @@ const buffer = await client.downloadMediaMessage(m);
 
 - **Inti Baileys v7**: Menggunakan `@whiskeysockets/baileys` versi `7.0.0-rc14` yang telah menutup celah keamanan `CVE-2026-48063`.
 - **Integrasi Termux Wake-Lock**: Saat mendeteksi lingkungan Android Termux, library secara otomatis menjalankan `termux-wake-lock` dan mengirim *presence heartbeat* berkala agar proses tidak dihentikan oleh *Android Doze* atau *carrier NAT timeout*.
-- **Tanpa Kompilasi Native (`node-gyp`)**: Seluruh dependensi dipilih agar dapat dipasang langsung pada arsitektur ARM64 maupun x86_64 tanpa memerlukan *toolchain* C++.
+- **Tanpa Kompilasi Native (`node-gyp`)**: Seluruh pemrosesan media (stiker, kompresi foto/video, konversi H.265/H.264, dan pembacaan metadata) berbasis FFmpeg/FFprobe sistem sehingga berjalan stabil di arsitektur ARM64 (Termux) maupun x86_64.
 - **Penanganan Pairing Handshake 401**: Membedakan penutupan soket sementara (kode `401` saat sinkronisasi awal *companion device*) dari pencabutan sesi permanen, sehingga kredensial yang baru dibuat tidak terhapus secara keliru.
 
 ---

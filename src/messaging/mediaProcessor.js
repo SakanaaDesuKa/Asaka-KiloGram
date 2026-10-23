@@ -682,7 +682,6 @@ export class MediaProcessor {
 
   async convertH265ToH264(source, options = {}) {
     return this.compressVideo(source, {
-      keepResolution: true,
       crf: 23,
       ...options,
       codec: 'h264',
@@ -691,7 +690,6 @@ export class MediaProcessor {
 
   async convertH264ToH265(source, options = {}) {
     return this.compressVideo(source, {
-      keepResolution: true,
       crf: 26,
       ...options,
       codec: 'h265',

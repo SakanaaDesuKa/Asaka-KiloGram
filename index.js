@@ -1,5 +1,5 @@
 /**
- * Asaka-KiloGram (v3.0)
+ * Asaka-KiloGram (v3.1)
  * Resilient WhatsApp multi-device framework wrapping Baileys v7.
  *
  * @license MIT
@@ -11,8 +11,28 @@ import { ConnectionGuard, connectionGuard } from './src/core/connectionGuard.js'
 import { AuthManager, authManager } from './src/core/authManager.js';
 import { Logger, logger, getLibraryVersion } from './src/core/logger.js';
 
-import { MessageBuilder, messageBuilder } from './src/messaging/messageBuilder.js';
-import { MediaProcessor, mediaProcessor } from './src/messaging/mediaProcessor.js';
+import {
+  MessageBuilder,
+  messageBuilder,
+  unwrapMessage,
+  parseMessage,
+  extractViewOnce,
+} from './src/messaging/messageBuilder.js';
+import {
+  MediaProcessor,
+  mediaProcessor,
+  compressImage,
+  compressVideo,
+  transcodeVideo,
+  convertH265ToH264,
+  convertH264ToH265,
+  compressMedia,
+  getMediaInfo,
+  inspectMedia,
+  probeMedia,
+  formatBytes,
+  formatDuration,
+} from './src/messaging/mediaProcessor.js';
 import { RateLimiter, rateLimiter } from './src/messaging/rateLimiter.js';
 
 import { LidPnResolver, lidPnResolver } from './src/identity/lidPnResolver.js';
@@ -97,8 +117,22 @@ export {
   getLibraryVersion,
   MessageBuilder,
   messageBuilder,
+  unwrapMessage,
+  parseMessage,
+  extractViewOnce,
   MediaProcessor,
   mediaProcessor,
+  compressImage,
+  compressVideo,
+  transcodeVideo,
+  convertH265ToH264,
+  convertH264ToH265,
+  compressMedia,
+  getMediaInfo,
+  inspectMedia,
+  probeMedia,
+  formatBytes,
+  formatDuration,
   RateLimiter,
   rateLimiter,
   Button,
