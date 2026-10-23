@@ -5,6 +5,125 @@ import crypto from 'crypto';
 import { logger as defaultLogger } from '../core/logger.js';
 import { makeSticker } from './stickerLib.js';
 
+const RESOLUTION_PRESETS = {
+  '2160p': 2160,
+  '4k': 2160,
+  '1440p': 1440,
+  '2k': 1440,
+  '1080p': 1080,
+  'fhd': 1080,
+  '720p': 720,
+  'hd': 720,
+  '480p': 480,
+  'sd': 480,
+  '360p': 360,
+  '240p': 240,
+};
+
+function gcd(a, b) {
+  let x = Math.abs(Math.round(a)) || 0;
+  let y = Math.abs(Math.round(b)) || 0;
+  while (y) {
+    const t = y;
+    y = x % y;
+    x = t;
+  }
+  return x || 1;
+}
+
+export function formatBytes(bytes) {
+  const num = Number(bytes) || 0;
+  if (num <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const idx = Math.min(Math.floor(Math.log(num) / Math.log(1024)), units.length - 1);
+  const val = num / Math.pow(1024, idx);
+  return `${val.toFixed(idx === 0 ? 0 : 2)} ${units[idx]}`;
+}
+
+export function formatDuration(seconds) {
+  const sec = Number(seconds);
+  if (!Number.isFinite(sec) || sec <= 0) return '00:00';
+  const hrs = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const secs = Math.floor(sec % 60);
+  const ms = Math.round((sec - Math.floor(sec)) * 100);
+  const pad = (n) => String(n).padStart(2, '0');
+  const base = hrs > 0 ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+  return ms > 0 ? `${base}.${pad(ms)}` : base;
+}
+
+function formatBitrate(bps) {
+  const num = Number(bps) || 0;
+  if (num <= 0) return '0 bps';
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)} Mbps`;
+  if (num >= 1_000) return `${(num / 1_000).toFixed(0)} kbps`;
+  return `${num} bps`;
+}
+
+function computeAspectRatio(width, height, rawDar) {
+  if (rawDar && typeof rawDar === 'string' && rawDar !== '0:1' && rawDar !== 'N/A' && rawDar.includes(':')) {
+    return rawDar;
+  }
+  if (!width || !height) return null;
+  const divisor = gcd(width, height);
+  return `${Math.round(width / divisor)}:${Math.round(height / divisor)}`;
+}
+
+function parseFrameRate(rateStr) {
+  if (!rateStr || typeof rateStr !== 'string') return 0;
+  if (rateStr.includes('/')) {
+    const [num, den] = rateStr.split('/').map(Number);
+    if (num && den) return Number((num / den).toFixed(2));
+    return 0;
+  }
+  const parsed = Number(rateStr);
+  return Number.isFinite(parsed) ? Number(parsed.toFixed(2)) : 0;
+}
+
+function detectMagicMime(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) {
+    return { mimeType: 'application/octet-stream', ext: 'bin', mediaType: 'unknown' };
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mimeType: 'image/jpeg', ext: 'jpg', mediaType: 'image' };
+  }
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return { mimeType: 'image/png', ext: 'png', mediaType: 'image' };
+  }
+  if (buf.slice(0, 3).toString('ascii') === 'GIF') {
+    return { mimeType: 'image/gif', ext: 'gif', mediaType: 'image' };
+  }
+  if (buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') {
+    return { mimeType: 'image/webp', ext: 'webp', mediaType: 'image' };
+  }
+  if (buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WAVE') {
+    return { mimeType: 'audio/wav', ext: 'wav', mediaType: 'audio' };
+  }
+  if (buf.slice(0, 4).toString('ascii') === 'OggS') {
+    return { mimeType: 'audio/ogg', ext: 'ogg', mediaType: 'audio' };
+  }
+  if (buf.slice(0, 4).toString('ascii') === 'fLaC') {
+    return { mimeType: 'audio/flac', ext: 'flac', mediaType: 'audio' };
+  }
+  if (buf.slice(0, 3).toString('ascii') === 'ID3' || (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)) {
+    return { mimeType: 'audio/mpeg', ext: 'mp3', mediaType: 'audio' };
+  }
+  if (buf.length >= 12 && buf.slice(4, 8).toString('ascii') === 'ftyp') {
+    const brand = buf.slice(8, 12).toString('ascii').trim().toLowerCase();
+    if (brand === 'avif' || brand === 'avis') {
+      return { mimeType: 'image/avif', ext: 'avif', mediaType: 'image' };
+    }
+    if (brand === 'm4a' || brand === 'M4A ') {
+      return { mimeType: 'audio/mp4', ext: 'm4a', mediaType: 'audio' };
+    }
+    return { mimeType: 'video/mp4', ext: 'mp4', mediaType: 'video' };
+  }
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+    return { mimeType: 'video/webm', ext: 'webm', mediaType: 'video' };
+  }
+  return { mimeType: 'application/octet-stream', ext: 'bin', mediaType: 'unknown' };
+}
+
 export class MediaProcessor {
   constructor(options = {}) {
     this.logger = options.logger || defaultLogger;
@@ -144,6 +263,451 @@ export class MediaProcessor {
     }
   }
 
+  // Extract comprehensive file, stream, codec, aspect ratio, FPS, duration, and date metadata via ffprobe.
+  async getMediaInfo(source, options = {}) {
+    let filePath = null;
+    let isTempFile = false;
+    let fileStat = null;
+    let fileName = options.fileName || null;
+    let buffer = null;
+
+    if (typeof source === 'string' && !/^https?:\/\//i.test(source.trim()) && !source.trim().startsWith('data:')) {
+      const resolved = path.isAbsolute(source.trim())
+        ? source.trim()
+        : path.join(process.cwd(), source.trim());
+      if (fs.existsSync(resolved)) {
+        filePath = resolved;
+        fileStat = await fs.promises.stat(resolved);
+        fileName = fileName || path.basename(resolved);
+        buffer = await fs.promises.readFile(resolved);
+      }
+    }
+
+    if (!buffer) {
+      buffer = await this.toBuffer(source);
+      if (typeof source === 'string' && /^https?:\/\//i.test(source.trim())) {
+        try {
+          const urlObj = new URL(source.trim());
+          fileName = fileName || path.basename(urlObj.pathname) || null;
+        } catch {}
+      }
+    }
+
+    const magic = detectMagicMime(buffer);
+    const ext = (fileName && path.extname(fileName).slice(1).toLowerCase()) || magic.ext;
+    fileName = fileName || `media_${Date.now()}.${ext}`;
+
+    if (!filePath) {
+      filePath = this.getTmpFilePath(ext);
+      isTempFile = true;
+      await fs.promises.writeFile(filePath, buffer);
+    }
+
+    try {
+      let probeData = { streams: [], format: {} };
+      try {
+        const { stdout } = await this.runProcess('ffprobe', [
+          '-v',
+          'quiet',
+          '-print_format',
+          'json',
+          '-show_format',
+          '-show_streams',
+          filePath,
+        ]);
+        probeData = JSON.parse(stdout || '{}');
+      } catch {}
+
+      const streams = Array.isArray(probeData.streams) ? probeData.streams : [];
+      const format = probeData.format || {};
+      const videoStream = streams.find((s) => s.codec_type === 'video') || null;
+      const audioStream = streams.find((s) => s.codec_type === 'audio') || null;
+
+      const width = Number(videoStream?.width) || null;
+      const height = Number(videoStream?.height) || null;
+      const resolution = width && height ? `${width}x${height}` : null;
+      const aspectRatio = computeAspectRatio(width, height, videoStream?.display_aspect_ratio);
+
+      let mediaType = magic.mediaType;
+      if (mediaType === 'unknown') {
+        const fmtName = String(format.format_name || '').toLowerCase();
+        if (fmtName.includes('image') || fmtName.includes('png') || fmtName.includes('webp') || fmtName.includes('jpeg')) {
+          mediaType = 'image';
+        } else if (videoStream && audioStream) {
+          mediaType = 'video';
+        } else if (audioStream && !videoStream) {
+          mediaType = 'audio';
+        } else if (videoStream) {
+          mediaType = Number(format.duration) > 0.1 ? 'video' : 'image';
+        }
+      }
+
+      const isImage = mediaType === 'image';
+      const fps = !isImage && videoStream
+        ? parseFrameRate(videoStream.avg_frame_rate !== '0/0' ? videoStream.avg_frame_rate : videoStream.r_frame_rate)
+        : 0;
+      const totalFrames = Number(videoStream?.nb_frames) || (isImage ? 1 : 0);
+
+      const rawDuration = Number(format.duration || videoStream?.duration || audioStream?.duration) || 0;
+      const durationSeconds = isImage && rawDuration <= 0.08 ? 0 : rawDuration;
+      const sizeBytes = fileStat ? fileStat.size : buffer.length;
+      const bitrate =
+        !isImage &&
+        (Number(format.bit_rate || videoStream?.bit_rate || audioStream?.bit_rate) ||
+          (durationSeconds > 0 ? Math.round((sizeBytes * 8) / durationSeconds) : 0)) ||
+        0;
+
+      const videoCodec = videoStream?.codec_name || null;
+      const audioCodec = audioStream?.codec_name || null;
+      const primaryCodec = videoCodec || audioCodec || ext;
+
+      const tags = {
+        ...(format.tags || {}),
+        ...(videoStream?.tags || {}),
+        ...(audioStream?.tags || {}),
+      };
+
+      const createdAtDate =
+        (tags.creation_time && new Date(tags.creation_time)) ||
+        (fileStat?.birthtime && fileStat.birthtime.getTime() > 0 ? fileStat.birthtime : fileStat?.mtime) ||
+        new Date();
+      const modifiedAtDate = fileStat?.mtime || createdAtDate;
+      const pixFmt = videoStream?.pix_fmt || null;
+
+      return {
+        fileName,
+        filePath: isTempFile ? null : filePath,
+        extension: ext,
+        mimeType: magic.mimeType,
+        mediaType,
+        sizeBytes,
+        sizeFormatted: formatBytes(sizeBytes),
+        createdAt: createdAtDate.toISOString(),
+        modifiedAt: modifiedAtDate.toISOString(),
+        dateFormatted: createdAtDate.toISOString().replace('T', ' ').slice(0, 19) + ' UTC',
+        width,
+        height,
+        resolution,
+        aspectRatio,
+        fps,
+        fpsFormatted: fps > 0 ? `${fps} fps` : null,
+        totalFrames,
+        durationSeconds: Number(durationSeconds.toFixed(2)),
+        durationFormatted: formatDuration(durationSeconds),
+        bitrate,
+        bitrateFormatted: formatBitrate(bitrate),
+        codec: primaryCodec,
+        videoCodec,
+        videoProfile: videoStream?.profile || null,
+        pixelFormat: pixFmt,
+        colorSpace: videoStream?.color_space || null,
+        hasAlpha: Boolean(pixFmt && (pixFmt.includes('rgba') || pixFmt.includes('yuva') || pixFmt.includes('ya'))),
+        isAnimated: Boolean((mediaType === 'video' && durationSeconds > 0) || totalFrames > 1),
+        audioCodec,
+        sampleRate: audioStream?.sample_rate ? Number(audioStream.sample_rate) : null,
+        channels: audioStream?.channels || null,
+        channelLayout: audioStream?.channel_layout || null,
+        hasVideo: Boolean(videoStream),
+        hasAudio: Boolean(audioStream),
+        containerFormat: format.format_name || ext,
+        tags,
+      };
+    } finally {
+      if (isTempFile) {
+        await this.cleanupTmpFile(filePath);
+      }
+    }
+  }
+
+  async inspectMedia(source, options = {}) {
+    return this.getMediaInfo(source, options);
+  }
+
+  async probeMedia(source, options = {}) {
+    return this.getMediaInfo(source, options);
+  }
+
+  // Compress image via FFmpeg by percentage/quality while preserving or scaling resolution.
+  async compressImage(source, options = {}) {
+    const inputBuf = await this.toBuffer(source);
+    const originalSize = inputBuf.length;
+    const magic = detectMagicMime(inputBuf);
+
+    let quality = options.quality !== undefined ? Number(options.quality) : null;
+    if (quality === null) {
+      const compressPercent = options.percent !== undefined ? Number(options.percent) : 40;
+      const clampedPercent = Math.min(Math.max(compressPercent, 1), 95);
+      quality = Math.max(5, Math.min(95, Math.round(100 - clampedPercent)));
+    } else {
+      quality = Math.min(Math.max(Math.round(quality), 5), 100);
+    }
+
+    const rawFormat = String(options.format || (magic.ext === 'png' ? 'jpeg' : magic.ext) || 'jpeg').toLowerCase();
+    const format = rawFormat === 'jpg' ? 'jpeg' : rawFormat;
+    const outExt = format === 'jpeg' ? 'jpg' : format;
+
+    const inputPath = this.getTmpFilePath(magic.ext || 'img');
+    const outputPath = this.getTmpFilePath(outExt);
+
+    await fs.promises.writeFile(inputPath, inputBuf);
+
+    try {
+      const info = await this.getMediaInfo(inputPath);
+      const originalWidth = info.width;
+      const originalHeight = info.height;
+
+      const keepResolution =
+        options.keepResolution !== undefined
+          ? Boolean(options.keepResolution)
+          : !(options.width || options.height || options.maxWidth || options.maxHeight || options.scalePercent || options.resolution);
+
+      const vfFilters = [];
+      if (!keepResolution && originalWidth && originalHeight) {
+        if (options.scalePercent) {
+          const factor = Math.min(Math.max(Number(options.scalePercent), 5), 100) / 100;
+          const w = Math.max(1, Math.round(originalWidth * factor));
+          const h = Math.max(1, Math.round(originalHeight * factor));
+          vfFilters.push(`scale=${w}:${h}`);
+        } else if (options.resolution) {
+          const presetH = RESOLUTION_PRESETS[String(options.resolution).toLowerCase()] || Number(options.resolution);
+          if (presetH && presetH > 0) {
+            vfFilters.push(`scale=-1:'min(${presetH},ih)'`);
+          }
+        } else if (options.width || options.height || options.maxWidth || options.maxHeight) {
+          const w = Number(options.width || options.maxWidth) || -1;
+          const h = Number(options.height || options.maxHeight) || -1;
+          vfFilters.push(`scale=${w}:${h}`);
+        }
+      }
+
+      const args = ['-y', '-i', inputPath];
+      if (vfFilters.length > 0) {
+        args.push('-vf', vfFilters.join(','));
+      }
+
+      let mimetype = 'image/jpeg';
+      if (format === 'webp') {
+        mimetype = 'image/webp';
+        args.push('-c:v', 'libwebp', '-qscale', String(quality));
+      } else if (format === 'png') {
+        mimetype = 'image/png';
+        args.push('-c:v', 'png', '-compression_level', '9');
+      } else {
+        mimetype = 'image/jpeg';
+        const qscale = Math.max(2, Math.min(31, Math.round(2 + ((100 - quality) / 100) * 29)));
+        args.push('-c:v', 'mjpeg', '-q:v', String(qscale));
+      }
+
+      args.push('-frames:v', '1', outputPath);
+      await this.runProcess('ffmpeg', args);
+
+      const outBuffer = await fs.promises.readFile(outputPath);
+      const outInfo = await this.getMediaInfo(outputPath);
+      const compressedSize = outBuffer.length;
+      const savedBytes = Math.max(0, originalSize - compressedSize);
+      const savedPercent = originalSize > 0 ? Number(((savedBytes / originalSize) * 100).toFixed(2)) : 0;
+
+      return {
+        buffer: outBuffer,
+        mimetype,
+        format,
+        width: outInfo.width || originalWidth,
+        height: outInfo.height || originalHeight,
+        originalWidth,
+        originalHeight,
+        originalSize,
+        originalSizeFormatted: formatBytes(originalSize),
+        compressedSize,
+        compressedSizeFormatted: formatBytes(compressedSize),
+        savedBytes,
+        savedPercent,
+        quality,
+        keepResolution,
+      };
+    } finally {
+      await this.cleanupTmpFile(inputPath);
+      await this.cleanupTmpFile(outputPath);
+    }
+  }
+
+  // Compress and/or transcode video (H.264 <-> H.265) with optional resolution preservation or scaling.
+  async compressVideo(source, options = {}) {
+    const inputBuf = await this.toBuffer(source);
+    const originalSize = inputBuf.length;
+    const inputPath = this.getTmpFilePath('in_mp4');
+    const outputPath = this.getTmpFilePath('out.mp4');
+
+    await fs.promises.writeFile(inputPath, inputBuf);
+
+    try {
+      const info = await this.getMediaInfo(inputPath);
+      const originalCodec = info.videoCodec || 'h264';
+      const originalWidth = info.width;
+      const originalHeight = info.height;
+
+      const requestedCodec = String(options.codec || 'h264').toLowerCase();
+      const isH265Target =
+        requestedCodec === 'h265' ||
+        requestedCodec === 'hevc' ||
+        requestedCodec === 'libx265';
+      const encoder = isH265Target ? 'libx265' : 'libx264';
+      const targetCodecName = isH265Target ? 'hevc' : 'h264';
+
+      const compressPercent =
+        options.percent !== undefined
+          ? Math.min(Math.max(Number(options.percent), 5), 95)
+          : null;
+
+      let crf = options.crf !== undefined ? Number(options.crf) : null;
+      if (crf === null) {
+        if (compressPercent !== null) {
+          const baseCrf = isH265Target ? 22 : 20;
+          crf = Math.round(baseCrf + (compressPercent / 100) * 18);
+        } else {
+          crf = isH265Target ? 28 : 26;
+        }
+      }
+
+      const keepResolution =
+        options.keepResolution !== undefined
+          ? Boolean(options.keepResolution)
+          : !(options.resolution || options.width || options.height || options.maxWidth || options.maxHeight || options.scalePercent);
+
+      const vfFilters = [];
+
+      if (!keepResolution) {
+        if (options.scalePercent && originalWidth && originalHeight) {
+          const factor = Math.min(Math.max(Number(options.scalePercent), 10), 100) / 100;
+          const w = Math.max(2, Math.floor((originalWidth * factor) / 2) * 2);
+          const h = Math.max(2, Math.floor((originalHeight * factor) / 2) * 2);
+          vfFilters.push(`scale=${w}:${h}`);
+        } else if (options.resolution) {
+          const resKey = String(options.resolution).toLowerCase();
+          const targetH = RESOLUTION_PRESETS[resKey] || parseInt(resKey, 10);
+          if (targetH && targetH > 0) {
+            vfFilters.push(`scale=-2:'min(${targetH},ih)'`);
+          }
+        } else if (options.width || options.height || options.maxWidth || options.maxHeight) {
+          const w = Number(options.width || options.maxWidth) || -2;
+          const h = Number(options.height || options.maxHeight) || -2;
+          const evenW = w > 0 ? Math.floor(w / 2) * 2 : -2;
+          const evenH = h > 0 ? Math.floor(h / 2) * 2 : -2;
+          vfFilters.push(`scale=${evenW}:${evenH}`);
+        }
+      } else {
+        vfFilters.push('scale=trunc(iw/2)*2:trunc(ih/2)*2');
+      }
+
+      if (options.fps && Number(options.fps) > 0) {
+        vfFilters.push(`fps=${Number(options.fps)}`);
+      }
+
+      const args = [
+        '-y',
+        '-i',
+        inputPath,
+        '-c:v',
+        encoder,
+        '-pix_fmt',
+        'yuv420p',
+        '-preset',
+        options.preset || 'veryfast',
+        '-crf',
+        String(crf),
+      ];
+
+      if (isH265Target) {
+        args.push('-tag:v', 'hvc1');
+      }
+
+      if (compressPercent !== null && info.bitrate > 0) {
+        const targetBitrate = Math.max(
+          80_000,
+          Math.round(info.bitrate * (1 - compressPercent / 100))
+        );
+        args.push('-maxrate', String(targetBitrate), '-bufsize', String(targetBitrate * 2));
+      } else if (options.maxBitrate) {
+        args.push('-maxrate', String(options.maxBitrate), '-bufsize', String(options.maxBitrate));
+      }
+
+      if (vfFilters.length > 0) {
+        args.push('-vf', vfFilters.join(','));
+      }
+
+      if (options.removeAudio === true) {
+        args.push('-an');
+      } else {
+        args.push('-c:a', 'aac', '-b:a', options.audioBitrate || '96k');
+      }
+
+      args.push('-movflags', '+faststart', outputPath);
+
+      await this.runProcess('ffmpeg', args);
+
+      const outBuffer = await fs.promises.readFile(outputPath);
+      const outInfo = await this.getMediaInfo(outputPath);
+      const compressedSize = outBuffer.length;
+      const savedBytes = Math.max(0, originalSize - compressedSize);
+      const savedPercent = originalSize > 0 ? Number(((savedBytes / originalSize) * 100).toFixed(2)) : 0;
+
+      return {
+        buffer: outBuffer,
+        mimetype: 'video/mp4',
+        codec: outInfo.videoCodec || targetCodecName,
+        originalCodec,
+        width: outInfo.width || originalWidth,
+        height: outInfo.height || originalHeight,
+        originalWidth,
+        originalHeight,
+        fps: outInfo.fps || info.fps,
+        durationSeconds: outInfo.durationSeconds || info.durationSeconds,
+        originalSize,
+        originalSizeFormatted: formatBytes(originalSize),
+        compressedSize,
+        compressedSizeFormatted: formatBytes(compressedSize),
+        savedBytes,
+        savedPercent,
+        crf,
+        keepResolution,
+      };
+    } finally {
+      await this.cleanupTmpFile(inputPath);
+      await this.cleanupTmpFile(outputPath);
+    }
+  }
+
+  async transcodeVideo(source, options = {}) {
+    return this.compressVideo(source, options);
+  }
+
+  async convertH265ToH264(source, options = {}) {
+    return this.compressVideo(source, {
+      keepResolution: true,
+      crf: 23,
+      ...options,
+      codec: 'h264',
+    });
+  }
+
+  async convertH264ToH265(source, options = {}) {
+    return this.compressVideo(source, {
+      keepResolution: true,
+      crf: 26,
+      ...options,
+      codec: 'h265',
+    });
+  }
+
+  // Automatically detect whether source is an image or video and run the corresponding compressor.
+  async compressMedia(source, options = {}) {
+    const buf = await this.toBuffer(source);
+    const magic = detectMagicMime(buf);
+    if (magic.mediaType === 'video' || options.type === 'video') {
+      return this.compressVideo(buf, options);
+    }
+    return this.compressImage(buf, options);
+  }
+
   // Convert input audio/video into Ogg/Opus mono required for WhatsApp PTT voice notes.
   async processVoice(source) {
     const inputBuf = await this.toBuffer(source);
@@ -197,7 +761,7 @@ export class MediaProcessor {
         };
       }
 
-      this.logger.info('MSG', `Transcoding video (${codec || 'non-h264'} -> H.264 yuv420p)...`);
+      this.logger.info('MEDIA', `Transcoding video (${codec || 'non-h264'} -> H.264 yuv420p)...`);
       const outputPath = this.getTmpFilePath('mp4');
 
       try {
@@ -280,4 +844,15 @@ export class MediaProcessor {
 }
 
 export const mediaProcessor = new MediaProcessor();
+
+export const compressImage = (source, options) => mediaProcessor.compressImage(source, options);
+export const compressVideo = (source, options) => mediaProcessor.compressVideo(source, options);
+export const transcodeVideo = (source, options) => mediaProcessor.transcodeVideo(source, options);
+export const convertH265ToH264 = (source, options) => mediaProcessor.convertH265ToH264(source, options);
+export const convertH264ToH265 = (source, options) => mediaProcessor.convertH264ToH265(source, options);
+export const compressMedia = (source, options) => mediaProcessor.compressMedia(source, options);
+export const getMediaInfo = (source, options) => mediaProcessor.getMediaInfo(source, options);
+export const inspectMedia = (source, options) => mediaProcessor.inspectMedia(source, options);
+export const probeMedia = (source, options) => mediaProcessor.probeMedia(source, options);
+
 export default mediaProcessor;
