@@ -13,6 +13,10 @@ export interface ConnectionOptions {
   messageDelay?: 'auto' | number | false;
   stickerPackName?: string;
   stickerAuthorName?: string;
+  autoCleanTmp?: boolean;
+  tmpCleanupIntervalMs?: number;
+  tmpCleanupMinutes?: number;
+  tmpDir?: string;
   version?: [number, number, number];
   customSocketConfig?: Record<string, any>;
 }
@@ -189,6 +193,8 @@ export declare class BaileysConnection extends EventEmitter {
   connectWithPairing(phoneNumber: string | number, opts?: Record<string, any>): Promise<string | null>;
   connectWithQR(opts?: Record<string, any>): Promise<void>;
   disconnect(reason?: string): Promise<void>;
+  configureTmpCleanup(config?: boolean | { enabled?: boolean; autoCleanTmp?: boolean; intervalMs?: number; tmpCleanupIntervalMs?: number; minutes?: number }): void;
+  cleanupTmp(maxAgeMs?: number): number;
 
   unwrapMessage(input: any): Record<string, any> | null;
   parseMessage(input: any): ParsedMessage;

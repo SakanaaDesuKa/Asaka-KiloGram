@@ -1,9 +1,17 @@
 import fs from 'fs';
-import { tmpdir } from 'os';
 import crypto from 'crypto';
 import path from 'path';
 import { spawn } from 'child_process';
 import webp from 'node-webpmux';
+
+const localTmpDir = path.resolve(process.cwd(), 'tmp');
+process.env.TMPDIR = localTmpDir;
+process.env.TEMP = localTmpDir;
+process.env.TMP = localTmpDir;
+
+if (!fs.existsSync(localTmpDir)) {
+  fs.mkdirSync(localTmpDir, { recursive: true });
+}
 
 const FFMPEG_BIN = fs.existsSync('/data/data/com.termux/files/usr/bin/ffmpeg')
   ? '/data/data/com.termux/files/usr/bin/ffmpeg'
@@ -19,8 +27,11 @@ const ANIMATED_TIERS = [
 ];
 
 function tmpFile(ext = 'tmp') {
+  if (!fs.existsSync(localTmpDir)) {
+    fs.mkdirSync(localTmpDir, { recursive: true });
+  }
   const cleanExt = ext.startsWith('.') ? ext.slice(1) : ext;
-  return path.join(tmpdir(), `stk_${crypto.randomBytes(6).readUIntLE(0, 6).toString(36)}.${cleanExt}`);
+  return path.join(localTmpDir, `stk_${crypto.randomBytes(6).readUIntLE(0, 6).toString(36)}.${cleanExt}`);
 }
 
 function safeUnlink(...files) {

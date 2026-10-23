@@ -69,6 +69,8 @@ import { BaileysConnection } from 'asaka-kilogram';
 
 const client = new BaileysConnection({
   sessionName: 'session',
+  autoCleanTmp: true,            // Default: true (bisa diubah ke false)
+  tmpCleanupIntervalMs: 600_000, // Default: 10 menit (600.000 ms), atau gunakan tmpCleanupMinutes: 10
 });
 
 // Gunakan format angka saja tanpa tanda '+' atau spasi
@@ -99,6 +101,8 @@ import { BaileysConnection } from 'asaka-kilogram';
 
 const client = new BaileysConnection({
   sessionName: 'session',
+  autoCleanTmp: true,            // Default: true (bisa diubah ke false)
+  tmpCleanupIntervalMs: 600_000, // Default: 10 menit (600.000 ms), atau gunakan tmpCleanupMinutes: 10
 });
 
 await client.connectWithQR();

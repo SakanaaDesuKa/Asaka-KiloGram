@@ -5,6 +5,13 @@ import crypto from 'crypto';
 import { logger as defaultLogger } from '../core/logger.js';
 import { makeSticker } from './stickerLib.js';
 
+const localTmpDir = path.resolve(process.cwd(), 'tmp');
+process.env.TMPDIR = localTmpDir;
+process.env.TEMP = localTmpDir;
+process.env.TMP = localTmpDir;
+
+const DEFAULT_TMP_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
+
 const RESOLUTION_PRESETS = {
   '2160p': 2160,
   '4k': 2160,
@@ -127,15 +134,88 @@ function detectMagicMime(buf) {
 export class MediaProcessor {
   constructor(options = {}) {
     this.logger = options.logger || defaultLogger;
-    this.tmpDir = path.join(process.cwd(), 'tmp');
+    this.tmpDir = options.tmpDir ? path.resolve(options.tmpDir) : localTmpDir;
     this.defaultPack = options.pack || 'Asaka-KiloGram';
     this.defaultAuthor = options.author || 'Asaka';
+
+    const envAutoClean = process.env.AUTO_CLEAN_TMP;
+    this.autoCleanTmp =
+      options.autoCleanTmp !== undefined
+        ? Boolean(options.autoCleanTmp)
+        : envAutoClean !== undefined
+          ? envAutoClean !== 'false' && envAutoClean !== '0'
+          : true;
+
+    const envInterval = Number(process.env.TMP_CLEANUP_INTERVAL_MS);
+    this.tmpCleanupIntervalMs =
+      (options.tmpCleanupMinutes ? Number(options.tmpCleanupMinutes) * 60_000 : null) ||
+      Number(options.tmpCleanupIntervalMs) ||
+      (envInterval > 0 ? envInterval : DEFAULT_TMP_CLEANUP_INTERVAL_MS);
+
+    this.cleanupTimer = null;
     this.ensureTmpDir();
+
+    if (this.autoCleanTmp) {
+      this.startAutoCleanTmp(this.tmpCleanupIntervalMs);
+    }
   }
 
+  // Force OS and child processes (FFmpeg/Sharp/Node) to use the local project tmp directory.
   ensureTmpDir() {
+    process.env.TMPDIR = this.tmpDir;
+    process.env.TEMP = this.tmpDir;
+    process.env.TMP = this.tmpDir;
+
     if (!fs.existsSync(this.tmpDir)) {
       fs.mkdirSync(this.tmpDir, { recursive: true });
+    }
+  }
+
+  startAutoCleanTmp(intervalMs = this.tmpCleanupIntervalMs) {
+    this.stopAutoCleanTmp();
+    const resolvedInterval = Number(intervalMs) > 0 ? Number(intervalMs) : DEFAULT_TMP_CLEANUP_INTERVAL_MS;
+    this.tmpCleanupIntervalMs = resolvedInterval;
+    this.autoCleanTmp = true;
+
+    this.cleanupTimer = setInterval(() => {
+      const removed = this.cleanupAllTmp();
+      if (removed > 0) {
+        this.logger.debug('MEDIA', `Auto-cleanup tmp menghapus ${removed} berkas sementara.`);
+      }
+    }, resolvedInterval);
+
+    if (this.cleanupTimer.unref) {
+      this.cleanupTimer.unref();
+    }
+  }
+
+  stopAutoCleanTmp() {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
+    this.autoCleanTmp = false;
+  }
+
+  configureTmpCleanup(config = {}) {
+    if (typeof config === 'boolean') {
+      if (config) {
+        this.startAutoCleanTmp(this.tmpCleanupIntervalMs);
+      } else {
+        this.stopAutoCleanTmp();
+      }
+      return;
+    }
+
+    const interval =
+      (config.minutes ? Number(config.minutes) * 60_000 : null) ||
+      Number(config.intervalMs || config.tmpCleanupIntervalMs) ||
+      this.tmpCleanupIntervalMs;
+
+    if (config.enabled === false || config.autoCleanTmp === false) {
+      this.stopAutoCleanTmp();
+    } else {
+      this.startAutoCleanTmp(interval);
     }
   }
 
@@ -157,19 +237,28 @@ export class MediaProcessor {
     }
   }
 
-  cleanupAllTmp() {
+  cleanupAllTmp(maxAgeMs = 0) {
+    let removedCount = 0;
     try {
       if (fs.existsSync(this.tmpDir)) {
+        const now = Date.now();
         const files = fs.readdirSync(this.tmpDir);
         for (const file of files) {
+          const fullPath = path.join(this.tmpDir, file);
           try {
-            fs.unlinkSync(path.join(this.tmpDir, file));
+            if (maxAgeMs > 0) {
+              const stat = fs.statSync(fullPath);
+              if (now - stat.mtimeMs < maxAgeMs) continue;
+            }
+            fs.unlinkSync(fullPath);
+            removedCount++;
           } catch {}
         }
       }
     } catch (err) {
       this.logger.debug('SISTEM', `Error membersihkan folder tmp: ${err.message}`);
     }
+    return removedCount;
   }
 
   async toBuffer(source) {

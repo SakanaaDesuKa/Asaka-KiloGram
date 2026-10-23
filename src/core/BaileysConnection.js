@@ -83,6 +83,10 @@ export class BaileysConnection extends EventEmitter {
       logger: this.logger,
       pack: options.stickerPackName,
       author: options.stickerAuthorName,
+      autoCleanTmp: options.autoCleanTmp,
+      tmpCleanupIntervalMs: options.tmpCleanupIntervalMs,
+      tmpCleanupMinutes: options.tmpCleanupMinutes,
+      tmpDir: options.tmpDir,
     });
     this.messageBuilder = new MessageBuilder({
       logger: this.logger,
@@ -554,6 +558,7 @@ export class BaileysConnection extends EventEmitter {
   async disconnect(reason = 'Manual Disconnect') {
     this.isManualDisconnect = true;
     this.stopHeartbeat();
+    this.mediaProcessor.stopAutoCleanTmp();
     this.connectionGuard.destroy();
     if (this.sock) {
       this.connectionGuard.safelyEndSocket(this.sock, reason);
@@ -562,6 +567,14 @@ export class BaileysConnection extends EventEmitter {
     this.isConnected = false;
     this.releaseTermuxWakeLock();
     this.logger.info('SISTEM', `Koneksi dihentikan: ${reason}`);
+  }
+
+  configureTmpCleanup(config = {}) {
+    return this.mediaProcessor.configureTmpCleanup(config);
+  }
+
+  cleanupTmp(maxAgeMs = 0) {
+    return this.mediaProcessor.cleanupAllTmp(maxAgeMs);
   }
 
   setupGracefulShutdown() {
