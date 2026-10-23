@@ -11,14 +11,19 @@ import makeWASocket, {
 import qrcode from 'qrcode-terminal';
 
 import { Logger, logger as defaultLogger } from './logger.js';
-import { AuthManager, authManager as defaultAuthManager } from './authManager.js';
+import { AuthManager } from './authManager.js';
 import { ConnectionGuard } from './connectionGuard.js';
-import { LidPnResolver, lidPnResolver as defaultLidPnResolver } from '../identity/lidPnResolver.js';
-import { GroupMetadataCache, groupMetadataCache as defaultGroupMetadataCache } from '../groups/groupMetadataCache.js';
-import { RateLimiter, rateLimiter as defaultRateLimiter } from '../messaging/rateLimiter.js';
-import { MediaProcessor, mediaProcessor as defaultMediaProcessor } from '../messaging/mediaProcessor.js';
-import { MessageBuilder, messageBuilder as defaultMessageBuilder } from '../messaging/messageBuilder.js';
-import { toPnJid, toLidJid, jidNormalizedUser, normalizeJid, extractPhoneNumber, extractSenderInfo } from '../identity/jidUtils.js';
+import { lidPnResolver as defaultLidPnResolver } from '../identity/lidPnResolver.js';
+import { groupMetadataCache as defaultGroupMetadataCache } from '../groups/groupMetadataCache.js';
+import { RateLimiter } from '../messaging/rateLimiter.js';
+import { MediaProcessor } from '../messaging/mediaProcessor.js';
+import {
+  MessageBuilder,
+  unwrapMessage,
+  parseMessage,
+  extractViewOnce,
+} from '../messaging/messageBuilder.js';
+import { normalizeJid, extractPhoneNumber, extractSenderInfo } from '../identity/jidUtils.js';
 
 class RetryCounterCache {
   constructor(ttlMs = 300_000) {
@@ -295,6 +300,9 @@ export class BaileysConnection extends EventEmitter {
 
     this.sock.sendAlbum = (jid, items, opts) => this.sendAlbum(jid, items, opts);
     this.sock.sendStickerPack = (jid, packData, opts) => this.sendStickerPack(jid, packData, opts);
+    this.sock.unwrapMessage = unwrapMessage;
+    this.sock.parseMessage = parseMessage;
+    this.sock.extractViewOnce = extractViewOnce;
 
     this._bindEvents();
 
@@ -345,7 +353,14 @@ export class BaileysConnection extends EventEmitter {
 
         const rawCode = await this.sock.requestPairingCode(this.pairingNumber);
         const formattedCode = rawCode?.match(/.{1,4}/g)?.join('-') || rawCode;
-        this.logger.success('AUTH', `KODE PAIRING WHATSAPP: ${formattedCode}`);
+        this.logger.printBox(
+          'KODE PAIRING WHATSAPP',
+          [
+            `Nomor Target : +${this.pairingNumber}`,
+            `Kode Pairing : ${formattedCode}`,
+          ],
+          'success'
+        );
         this.emit('pairing-code', formattedCode);
         return formattedCode;
       } catch (err) {
@@ -381,16 +396,32 @@ export class BaileysConnection extends EventEmitter {
       }
     });
 
-    // Retain up to 1000 recent messages in memory for retry and media-caption edit lookups.
+    // Unwrap ephemeral/viewOnce wrappers on incoming messages and cache up to 1000 payloads.
     sock.ev.on('messages.upsert', ({ messages }) => {
       this.connectionGuard.touch();
       if (Array.isArray(messages)) {
         for (const msg of messages) {
-          if (msg?.key?.id && msg?.message) {
-            this.messageCache.set(msg.key.id, msg.message);
-            if (this.messageCache.size > 1000) {
-              const firstKey = this.messageCache.keys().next().value;
-              this.messageCache.delete(firstKey);
+          if (msg?.message) {
+            const unwrapped = unwrapMessage(msg.message);
+            const parsed = parseMessage(msg);
+            Object.defineProperty(msg, 'unwrapped', {
+              value: unwrapped,
+              writable: true,
+              configurable: true,
+              enumerable: false,
+            });
+            Object.defineProperty(msg, 'parsed', {
+              value: parsed,
+              writable: true,
+              configurable: true,
+              enumerable: false,
+            });
+            if (msg?.key?.id) {
+              this.messageCache.set(msg.key.id, unwrapped || msg.message);
+              if (this.messageCache.size > 1000) {
+                const firstKey = this.messageCache.keys().next().value;
+                this.messageCache.delete(firstKey);
+              }
             }
           }
         }
@@ -551,6 +582,44 @@ export class BaileysConnection extends EventEmitter {
     process.once('SIGTERM', () => handleSignal('SIGTERM'));
   }
 
+  unwrapMessage(input) {
+    return unwrapMessage(input);
+  }
+
+  parseMessage(input) {
+    return parseMessage(input);
+  }
+
+  extractViewOnce(input) {
+    return extractViewOnce(input);
+  }
+
+  async downloadViewOnce(input) {
+    const vo = extractViewOnce(input);
+    if (!vo) {
+      throw new Error('Pesan bukan merupakan viewOnceMessage / viewOnceMessageV2.');
+    }
+    const syntheticMsg = {
+      key: vo.key || input?.key || { remoteJid: '', id: 'vo' },
+      message: vo.message,
+    };
+    const buffer = await this.downloadMediaMessage(syntheticMsg);
+    return {
+      buffer,
+      mediaType: vo.mediaType,
+      mimetype: vo.mimetype,
+      caption: vo.caption,
+      wrapperType: vo.wrapperType,
+      fromQuoted: vo.fromQuoted,
+      content: vo.content,
+      message: vo.message,
+    };
+  }
+
+  async readViewOnce(input) {
+    return this.downloadViewOnce(input);
+  }
+
   async sendText(jid, text, opts) {
     return this.messageBuilder.sendText(this.sock, jid, text, opts);
   }
@@ -573,6 +642,14 @@ export class BaileysConnection extends EventEmitter {
 
   async sendAudio(jid, src, opts) {
     return this.messageBuilder.sendAudio(this.sock, jid, src, opts);
+  }
+
+  async sendViewOnce(jid, src, caption, opts) {
+    return this.messageBuilder.sendViewOnce(this.sock, jid, src, caption, opts);
+  }
+
+  async sendEphemeral(jid, content, expirationSeconds, opts) {
+    return this.messageBuilder.sendEphemeral(this.sock, jid, content, expirationSeconds, opts);
   }
 
   async sendSticker(jid, src, opts) {
@@ -741,13 +818,22 @@ export class BaileysConnection extends EventEmitter {
     return this.groupMetadataCache.isBotAdmin(this.sock, metadata, this);
   }
 
+  // Unwrap ephemeral and viewOnce containers before passing the message to Baileys downloadMediaMessage.
   async downloadMediaMessage(message) {
     if (!this.sock) {
       throw new Error('Socket WhatsApp belum terhubung.');
     }
+    const unwrapped = unwrapMessage(message);
+    const normalizedMsg =
+      message?.message && unwrapped
+        ? { ...message, message: unwrapped }
+        : unwrapped
+          ? { key: message?.key || {}, message: unwrapped }
+          : message;
+
     const pinoLogger = this.logger.createPino(this.baileysLogLevel);
     return await downloadMediaMessage(
-      message,
+      normalizedMsg,
       'buffer',
       {},
       {

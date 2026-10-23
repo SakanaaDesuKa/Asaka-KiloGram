@@ -10,11 +10,265 @@ import { mediaProcessor as defaultMediaProcessor } from './mediaProcessor.js';
 import { rateLimiter as defaultRateLimiter } from './rateLimiter.js';
 import { jidNormalizedUser, toPnJid } from '../identity/jidUtils.js';
 
+const WRAPPER_KEYS = [
+  'ephemeralMessage',
+  'viewOnceMessage',
+  'viewOnceMessageV2',
+  'viewOnceMessageV2Extension',
+  'documentWithCaptionMessage',
+  'editedMessage',
+];
+
+const MEDIA_KEYS = [
+  'imageMessage',
+  'videoMessage',
+  'audioMessage',
+  'stickerMessage',
+  'documentMessage',
+  'ptvMessage',
+];
+
+const IGNORED_MESSAGE_KEYS = new Set([
+  'messageContextInfo',
+  'senderKeyDistributionMessage',
+]);
+
+// Recursively peel off ephemeral, viewOnce, viewOnceV2, and edited message wrappers.
+export function unwrapMessage(input) {
+  if (!input || typeof input !== 'object') return null;
+
+  let current = input.message && typeof input.message === 'object' ? input.message : input;
+
+  for (let depth = 0; depth < 8; depth++) {
+    if (!current || typeof current !== 'object') break;
+
+    let unwrappedNext = null;
+    for (const wrapperKey of WRAPPER_KEYS) {
+      if (current[wrapperKey]?.message) {
+        unwrappedNext = current[wrapperKey].message;
+        break;
+      }
+    }
+
+    if (!unwrappedNext && current.protocolMessage?.editedMessage) {
+      unwrappedNext = current.protocolMessage.editedMessage;
+    }
+
+    if (unwrappedNext) {
+      current = unwrappedNext;
+    } else {
+      break;
+    }
+  }
+
+  return current;
+}
+
+// Inspect wrapper layers and return normalized content, text, media flags, and unwrapped quoted message.
+export function parseMessage(input) {
+  if (!input || typeof input !== 'object') {
+    return {
+      type: null,
+      content: null,
+      message: null,
+      text: '',
+      caption: '',
+      isEphemeral: false,
+      ephemeralExpiration: 0,
+      isViewOnce: false,
+      wrapperType: null,
+      wrappers: [],
+      isMedia: false,
+      mimetype: null,
+      contextInfo: null,
+      quoted: null,
+    };
+  }
+
+  const rawRoot = input.message && typeof input.message === 'object' ? input.message : input;
+  const wrappers = [];
+  let current = rawRoot;
+
+  for (let depth = 0; depth < 8; depth++) {
+    if (!current || typeof current !== 'object') break;
+
+    let matchedWrapper = null;
+    let nextMessage = null;
+
+    for (const wrapperKey of WRAPPER_KEYS) {
+      if (current[wrapperKey]?.message) {
+        matchedWrapper = wrapperKey;
+        nextMessage = current[wrapperKey].message;
+        break;
+      }
+    }
+
+    if (!matchedWrapper && current.protocolMessage?.editedMessage) {
+      matchedWrapper = 'editedMessage';
+      nextMessage = current.protocolMessage.editedMessage;
+    }
+
+    if (matchedWrapper && nextMessage) {
+      wrappers.push(matchedWrapper);
+      current = nextMessage;
+    } else {
+      break;
+    }
+  }
+
+  const keys = Object.keys(current || {}).filter((k) => !IGNORED_MESSAGE_KEYS.has(k));
+  const type = keys[0] || Object.keys(current || {})[0] || null;
+  const content = type ? current[type] : null;
+  const contextInfo = (content && typeof content === 'object' && content.contextInfo) || null;
+
+  const isEphemeral =
+    wrappers.includes('ephemeralMessage') ||
+    Boolean(contextInfo?.expiration && Number(contextInfo.expiration) > 0);
+  const ephemeralExpiration = Number(contextInfo?.expiration) || 0;
+
+  const isViewOnce =
+    wrappers.includes('viewOnceMessage') ||
+    wrappers.includes('viewOnceMessageV2') ||
+    wrappers.includes('viewOnceMessageV2Extension') ||
+    Boolean(content && typeof content === 'object' && content.viewOnce === true);
+
+  const caption =
+    (content && typeof content === 'object' && (content.caption || content.title || '')) || '';
+
+  const text =
+    (typeof current?.conversation === 'string' && current.conversation) ||
+    content?.text ||
+    caption ||
+    content?.contentText ||
+    content?.body?.text ||
+    content?.selectedButtonId ||
+    content?.singleSelectReply?.selectedRowId ||
+    '';
+
+  const isMedia = Boolean(type && MEDIA_KEYS.includes(type));
+  const mimetype = (content && typeof content === 'object' && content.mimetype) || null;
+
+  let quoted = null;
+  if (contextInfo?.quotedMessage) {
+    const unwrappedQuoted = unwrapMessage(contextInfo.quotedMessage);
+    const qKeys = Object.keys(unwrappedQuoted || {}).filter((k) => !IGNORED_MESSAGE_KEYS.has(k));
+    const qType = qKeys[0] || null;
+    const qContent = qType ? unwrappedQuoted[qType] : null;
+    const qWrappers = [];
+
+    let qCursor = contextInfo.quotedMessage;
+    for (let d = 0; d < 6; d++) {
+      const wKey = WRAPPER_KEYS.find((k) => qCursor?.[k]?.message);
+      if (wKey) {
+        qWrappers.push(wKey);
+        qCursor = qCursor[wKey].message;
+      } else {
+        break;
+      }
+    }
+
+    const qIsViewOnce =
+      qWrappers.includes('viewOnceMessage') ||
+      qWrappers.includes('viewOnceMessageV2') ||
+      qWrappers.includes('viewOnceMessageV2Extension') ||
+      Boolean(qContent?.viewOnce === true);
+
+    const qText =
+      unwrappedQuoted?.conversation ||
+      qContent?.text ||
+      qContent?.caption ||
+      '';
+
+    quoted = {
+      key: {
+        remoteJid: input.key?.remoteJid || '',
+        fromMe: false,
+        id: contextInfo.stanzaId || '',
+        participant: contextInfo.participant || undefined,
+      },
+      participant: contextInfo.participant || '',
+      message: unwrappedQuoted,
+      rawMessage: contextInfo.quotedMessage,
+      type: qType,
+      content: qContent,
+      text: qText,
+      isViewOnce: qIsViewOnce,
+      isEphemeral: qWrappers.includes('ephemeralMessage'),
+      isMedia: Boolean(qType && MEDIA_KEYS.includes(qType)),
+      mimetype: qContent?.mimetype || null,
+    };
+  }
+
+  return {
+    type,
+    content,
+    message: current,
+    text,
+    caption,
+    isEphemeral,
+    ephemeralExpiration,
+    isViewOnce,
+    wrapperType: wrappers[0] || null,
+    wrappers,
+    isMedia,
+    mimetype,
+    contextInfo,
+    quoted,
+  };
+}
+
+// Extract viewOnce payload from either the main message or its quoted reply.
+export function extractViewOnce(input) {
+  const parsed = parseMessage(input);
+  if (parsed.isViewOnce && parsed.message) {
+    return {
+      isViewOnce: true,
+      fromQuoted: false,
+      wrapperType:
+        parsed.wrappers.find((w) => w.startsWith('viewOnce')) || 'viewOnce',
+      mediaType: parsed.type,
+      content: parsed.content,
+      message: parsed.message,
+      caption: parsed.caption,
+      mimetype: parsed.mimetype,
+      key: input?.key || null,
+    };
+  }
+
+  if (parsed.quoted?.isViewOnce && parsed.quoted.message) {
+    return {
+      isViewOnce: true,
+      fromQuoted: true,
+      wrapperType: 'viewOnceQuoted',
+      mediaType: parsed.quoted.type,
+      content: parsed.quoted.content,
+      message: parsed.quoted.message,
+      caption: parsed.quoted.content?.caption || '',
+      mimetype: parsed.quoted.mimetype,
+      key: parsed.quoted.key,
+    };
+  }
+
+  return null;
+}
+
 export class MessageBuilder {
   constructor(options = {}) {
     this.logger = options.logger || defaultLogger;
     this.mediaProcessor = options.mediaProcessor || defaultMediaProcessor;
     this.rateLimiter = options.rateLimiter || defaultRateLimiter;
+  }
+
+  unwrapMessage(input) {
+    return unwrapMessage(input);
+  }
+
+  parseMessage(input) {
+    return parseMessage(input);
+  }
+
+  extractViewOnce(input) {
+    return extractViewOnce(input);
   }
 
   async _sendWithLimit(sock, rawJid, content, opts = {}) {
@@ -25,14 +279,29 @@ export class MessageBuilder {
     const jid = jidNormalizedUser(rawJid);
     await this.rateLimiter.acquire(jid);
 
+    const sendOpts = { ...opts };
+    if (opts.ephemeralExpiration !== undefined && sendOpts.ephemeralExpiration === undefined) {
+      sendOpts.ephemeralExpiration = opts.ephemeralExpiration;
+    } else if (opts.quoted) {
+      const qParsed = parseMessage(opts.quoted);
+      if (qParsed.ephemeralExpiration > 0 && sendOpts.ephemeralExpiration === undefined) {
+        sendOpts.ephemeralExpiration = qParsed.ephemeralExpiration;
+      }
+    }
+
+    const payload = { ...content };
+    if (opts.viewOnce === true && payload.viewOnce === undefined) {
+      payload.viewOnce = true;
+    }
+
     try {
-      const result = await sock.sendMessage(jid, content, opts);
+      const result = await sock.sendMessage(jid, payload, sendOpts);
       this.rateLimiter.recordSuccess(jid);
 
-      // Cache outgoing message payload so editMessage and getMessage can reference it later.
+      // Cache unwrapped outgoing message payload so editMessage and getMessage can reference it later.
       if (result?.key?.id && result?.message) {
         if (sock.messageCache?.set && typeof sock.messageCache.set === 'function') {
-          sock.messageCache.set(result.key.id, result.message);
+          sock.messageCache.set(result.key.id, unwrapMessage(result.message) || result.message);
         }
       }
 
@@ -55,6 +324,7 @@ export class MessageBuilder {
       {
         image: buffer,
         caption: caption || undefined,
+        viewOnce: Boolean(opts.viewOnce),
         ...opts.contentOptions,
       },
       opts
@@ -70,6 +340,7 @@ export class MessageBuilder {
         video: buffer,
         mimetype: mimetype || 'video/mp4',
         caption: caption || undefined,
+        viewOnce: Boolean(opts.viewOnce),
         ...opts.contentOptions,
       },
       opts
@@ -89,6 +360,7 @@ export class MessageBuilder {
         audio: buffer,
         mimetype,
         ptt,
+        viewOnce: Boolean(opts.viewOnce),
         ...opts.contentOptions,
       },
       opts
@@ -104,10 +376,46 @@ export class MessageBuilder {
         audio: buffer,
         mimetype: opts.mimetype || 'audio/mp4',
         ptt: false,
+        viewOnce: Boolean(opts.viewOnce),
         ...opts.contentOptions,
       },
       opts
     );
+  }
+
+  // Send image, video, or audio as a View Once message with automatic media type detection.
+  async sendViewOnce(sock, jid, src, caption = '', opts = {}) {
+    const mediaType = opts.type || opts.mediaType || null;
+    const mergedOpts = { ...opts, viewOnce: true };
+
+    if (mediaType === 'video') {
+      return this.sendVideo(sock, jid, src, caption, mergedOpts);
+    }
+    if (mediaType === 'voice' || mediaType === 'ptt') {
+      return this.sendVoice(sock, jid, src, mergedOpts);
+    }
+    if (mediaType === 'audio') {
+      return this.sendAudio(sock, jid, src, mergedOpts);
+    }
+    if (mediaType === 'image') {
+      return this.sendImg(sock, jid, src, caption, mergedOpts);
+    }
+
+    const buffer = await this.mediaProcessor.toBuffer(src);
+    const isMp4 = buffer.length > 8 && buffer.slice(4, 8).toString('ascii') === 'ftyp';
+    if (isMp4) {
+      return this.sendVideo(sock, jid, buffer, caption, mergedOpts);
+    }
+    return this.sendImg(sock, jid, buffer, caption, mergedOpts);
+  }
+
+  // Send any message payload with an explicit ephemeral expiration timer (default 24 hours).
+  async sendEphemeral(sock, jid, content, expirationSeconds = 86400, opts = {}) {
+    const payload = typeof content === 'string' ? { text: content } : content;
+    return this._sendWithLimit(sock, jid, payload, {
+      ...opts,
+      ephemeralExpiration: Number(expirationSeconds) || 86400,
+    });
   }
 
   async sendSticker(sock, jid, src, opts = {}) {
@@ -489,11 +797,13 @@ export class MessageBuilder {
     }
 
     const captionOrText = editContent.caption !== undefined ? editContent.caption : editContent.text;
-    const originalMessage =
+    const rawOriginal =
       opts.originalMessage ||
       (sock?.messageCache?.get && sock.messageCache.get(key.id)) ||
       (sock?.loadMessage && (await sock.loadMessage(key.id).catch(() => null))) ||
       (sock?.getMessage && (await sock.getMessage(key).catch(() => null)));
+
+    const originalMessage = unwrapMessage(rawOriginal) || rawOriginal;
 
     if (originalMessage && typeof originalMessage === 'object') {
       const mediaType = Object.keys(originalMessage).find((k) =>
