@@ -1,0 +1,48 @@
+{
+  "name": "asaka-kilogram",
+  "version": "3.0.0",
+  "description": "Resilient, Termux-ready WhatsApp multi-device framework built on Baileys v7",
+  "main": "index.js",
+  "types": "./index.d.ts",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./builder": "./src/builder/MessageBuilder.js",
+    "./MessageBuilder": "./src/builder/MessageBuilder.js",
+    "./sticker": "./src/messaging/stickerLib.js"
+  },
+  "scripts": {
+    "test": "node --check index.js && node --check src/core/BaileysConnection.js && node --check src/messaging/messageBuilder.js && node --check src/messaging/stickerLib.js"
+  },
+  "keywords": [
+    "whatsapp",
+    "baileys",
+    "termux",
+    "bot",
+    "whatsapp-bot",
+    "asaka",
+    "kilogram",
+    "multi-device"
+  ],
+  "author": "Asaka",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SakanaaDesuKa/Asaka-KiloGram.git"
+  },
+  "bugs": {
+    "url": "https://github.com/SakanaaDesuKa/Asaka-KiloGram/issues"
+  },
+  "homepage": "https://github.com/SakanaaDesuKa/Asaka-KiloGram#readme",
+  "dependencies": {
+    "@whiskeysockets/baileys": "7.0.0-rc14",
+    "fluent-ffmpeg": "^2.1.3",
+    "node-webpmux": "^3.2.1",
+    "pino": "^9.6.0",
+    "qrcode-terminal": "^0.12.0",
+    "sharp": "^0.35.4"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
