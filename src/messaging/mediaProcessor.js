@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
 import crypto from 'crypto';
+import webp from 'node-webpmux';
 import { logger as defaultLogger } from '../core/logger.js';
 import { makeSticker } from './stickerLib.js';
 
@@ -412,8 +413,39 @@ export class MediaProcessor {
       const videoStream = streams.find((s) => s.codec_type === 'video') || null;
       const audioStream = streams.find((s) => s.codec_type === 'audio') || null;
 
-      const width = Number(videoStream?.width) || null;
-      const height = Number(videoStream?.height) || null;
+      let webpMeta = null;
+      if (magic.mimeType === 'image/webp') {
+        try {
+          const wpImg = new webp.Image();
+          await wpImg.load(filePath);
+          const frameCount = wpImg.hasAnim && Array.isArray(wpImg.frames) ? wpImg.frames.length : 1;
+          const totalDelayMs =
+            wpImg.hasAnim && Array.isArray(wpImg.frames)
+              ? wpImg.frames.reduce((sum, f) => sum + (Number(f.delay) || 66), 0)
+              : 0;
+          const durationSec = totalDelayMs > 0 ? totalDelayMs / 1000 : 0;
+          const computedFps = durationSec > 0 ? Number((frameCount / durationSec).toFixed(2)) : 0;
+          let stickerTags = {};
+          if (wpImg.exif && wpImg.exif.length > 22) {
+            try {
+              stickerTags = JSON.parse(wpImg.exif.slice(22).toString('utf8'));
+            } catch {}
+          }
+          webpMeta = {
+            width: wpImg.width || null,
+            height: wpImg.height || null,
+            hasAnim: Boolean(wpImg.hasAnim && frameCount > 1),
+            hasAlpha: Boolean(wpImg.hasAlpha),
+            totalFrames: frameCount,
+            durationSeconds: durationSec,
+            fps: computedFps,
+            stickerTags,
+          };
+        } catch {}
+      }
+
+      const width = Number(videoStream?.width) || webpMeta?.width || null;
+      const height = Number(videoStream?.height) || webpMeta?.height || null;
       const resolution = width && height ? `${width}x${height}` : null;
       const aspectRatio = computeAspectRatio(width, height, videoStream?.display_aspect_ratio);
 
@@ -431,13 +463,19 @@ export class MediaProcessor {
         }
       }
 
-      const isImage = mediaType === 'image';
-      const fps = !isImage && videoStream
-        ? parseFrameRate(videoStream.avg_frame_rate !== '0/0' ? videoStream.avg_frame_rate : videoStream.r_frame_rate)
-        : 0;
-      const totalFrames = Number(videoStream?.nb_frames) || (isImage ? 1 : 0);
+      const isImage = mediaType === 'image' && !webpMeta?.hasAnim;
+      const fps = webpMeta?.hasAnim
+        ? webpMeta.fps
+        : !isImage && videoStream
+          ? parseFrameRate(videoStream.avg_frame_rate !== '0/0' ? videoStream.avg_frame_rate : videoStream.r_frame_rate)
+          : 0;
+      const totalFrames = webpMeta
+        ? webpMeta.totalFrames
+        : Number(videoStream?.nb_frames) || (isImage ? 1 : 0);
 
-      const rawDuration = Number(format.duration || videoStream?.duration || audioStream?.duration) || 0;
+      const rawDuration = webpMeta?.hasAnim
+        ? webpMeta.durationSeconds
+        : Number(format.duration || videoStream?.duration || audioStream?.duration) || 0;
       const durationSeconds = isImage && rawDuration <= 0.08 ? 0 : rawDuration;
       const sizeBytes = fileStat ? fileStat.size : buffer.length;
       const bitrate =
@@ -446,7 +484,7 @@ export class MediaProcessor {
           (durationSeconds > 0 ? Math.round((sizeBytes * 8) / durationSeconds) : 0)) ||
         0;
 
-      const videoCodec = videoStream?.codec_name || null;
+      const videoCodec = videoStream?.codec_name || (magic.mimeType === 'image/webp' ? 'webp' : null);
       const audioCodec = audioStream?.codec_name || null;
       const primaryCodec = videoCodec || audioCodec || ext;
 
@@ -454,6 +492,7 @@ export class MediaProcessor {
         ...(format.tags || {}),
         ...(videoStream?.tags || {}),
         ...(audioStream?.tags || {}),
+        ...(webpMeta?.stickerTags || {}),
       };
 
       const createdAtDate =
@@ -490,13 +529,18 @@ export class MediaProcessor {
         videoProfile: videoStream?.profile || null,
         pixelFormat: pixFmt,
         colorSpace: videoStream?.color_space || null,
-        hasAlpha: Boolean(pixFmt && (pixFmt.includes('rgba') || pixFmt.includes('yuva') || pixFmt.includes('ya'))),
-        isAnimated: Boolean((mediaType === 'video' && durationSeconds > 0) || totalFrames > 1),
+        hasAlpha: Boolean(
+          webpMeta?.hasAlpha ||
+            (pixFmt && (pixFmt.includes('rgba') || pixFmt.includes('yuva') || pixFmt.includes('ya')))
+        ),
+        isAnimated: Boolean(
+          webpMeta?.hasAnim || (mediaType === 'video' && durationSeconds > 0) || totalFrames > 1
+        ),
         audioCodec,
         sampleRate: audioStream?.sample_rate ? Number(audioStream.sample_rate) : null,
         channels: audioStream?.channels || null,
         channelLayout: audioStream?.channel_layout || null,
-        hasVideo: Boolean(videoStream),
+        hasVideo: Boolean(videoStream || webpMeta),
         hasAudio: Boolean(audioStream),
         containerFormat: format.format_name || ext,
         tags,

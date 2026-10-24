@@ -20,10 +20,10 @@ const FFMPEG_BIN = fs.existsSync('/data/data/com.termux/files/usr/bin/ffmpeg')
 // WhatsApp enforces a strict 500 KB ceiling on animated WebP stickers.
 const MAX_ANIMATED_BYTES = 500 * 1024;
 const ANIMATED_TIERS = [
-  { fps: 15, duration: 8 },
-  { fps: 12, duration: 7 },
-  { fps: 10, duration: 6 },
-  { fps: 8, duration: 5 },
+  { fps: 15, duration: 8, qscale: 75 },
+  { fps: 12, duration: 7, qscale: 65 },
+  { fps: 10, duration: 6, qscale: 55 },
+  { fps: 8, duration: 5, qscale: 45 },
 ];
 
 function tmpFile(ext = 'tmp') {
@@ -37,7 +37,14 @@ function tmpFile(ext = 'tmp') {
 function safeUnlink(...files) {
   for (const f of files) {
     try {
-      if (f && fs.existsSync(f)) fs.unlinkSync(f);
+      if (f && fs.existsSync(f)) {
+        const stat = fs.statSync(f);
+        if (stat.isDirectory()) {
+          fs.rmSync(f, { recursive: true, force: true });
+        } else {
+          fs.unlinkSync(f);
+        }
+      }
     } catch {}
   }
 }
@@ -61,7 +68,7 @@ export function buildExifBuffer(packName = 'Asaka-KiloGram', author = 'Asaka', e
   return exif;
 }
 
-// Set VP8X EXIF bit (0x08) and append RIFF-aligned EXIF chunk for animated WebP buffers.
+// Strip any existing EXIF RIFF chunk, set VP8X EXIF bit (0x08), and append a RIFF-aligned EXIF chunk.
 export function injectExif(buf, exifData) {
   if (
     buf.length < 20 ||
@@ -72,7 +79,21 @@ export function injectExif(buf, exifData) {
     return buf;
   }
 
-  const result = Buffer.from(buf);
+  const keptChunks = [Buffer.from(buf.slice(0, 12))];
+  let offset = 12;
+  while (offset + 8 <= buf.length) {
+    const fourCC = buf.slice(offset, offset + 4).toString('ascii');
+    const chunkSize = buf.readUInt32LE(offset + 4);
+    const paddedSize = chunkSize + (chunkSize % 2);
+    const chunkEnd = Math.min(buf.length, offset + 8 + paddedSize);
+
+    if (fourCC !== 'EXIF') {
+      keptChunks.push(Buffer.from(buf.slice(offset, chunkEnd)));
+    }
+    offset = chunkEnd;
+  }
+
+  const result = Buffer.concat(keptChunks);
   result[20] |= 0x08;
 
   const sizeBuf = Buffer.alloc(4);
@@ -180,7 +201,7 @@ function normalizeWatermark(options = {}) {
 // Crop to 512x512 square by default, or preserve original aspect ratio inside 512x512 when 'auto'.
 function getScaleCropFilter(aspect = '1:1') {
   if (aspect === 'auto') {
-    return 'scale=512:512:force_original_aspect_ratio=decrease';
+    return 'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000';
   }
   return 'scale=512:512:force_original_aspect_ratio=increase,crop=512:512';
 }
@@ -214,6 +235,96 @@ function buildTextWatermarkFilter(wm) {
   const fontFile = getSystemFontFile();
   const fontOption = fontFile ? `:fontfile='${fontFile}'` : '';
   return `drawtext=text='${escaped}'${fontOption}:fontsize=16:fontcolor=${color}@${opacity}:shadowcolor=black@0.7:shadowx=1:shadowy=1:x=w-tw-15:y=h-th-15`;
+}
+
+// Demux animated WebP into static single-frame WebP files and an ffconcat manifest because FFmpeg's native WebP decoder does not decode ANIM/ANMF chunks.
+async function demuxAnimatedWebpToConcat(webpPath) {
+  const img = new webp.Image();
+  await img.load(webpPath);
+
+  if (!img.hasAnim || !Array.isArray(img.anim?.frames) || img.anim.frames.length === 0) {
+    throw new Error('Berkas WebP bukan stiker animasi yang valid.');
+  }
+
+  const canvasW = img.width || 512;
+  const canvasH = img.height || 512;
+
+  if (img.data?.extended) {
+    img.data.extended.hasEXIF = false;
+    img.data.extended.hasICCP = false;
+    img.data.extended.hasXMP = false;
+  }
+
+  const frameDir = path.join(
+    localTmpDir,
+    `stk_frames_${crypto.randomBytes(6).readUIntLE(0, 6).toString(36)}`
+  );
+  fs.mkdirSync(frameDir, { recursive: true });
+
+  const concatLines = ['ffconcat version 1.0'];
+  let prevFullFramePath = null;
+
+  for (let i = 0; i < img.anim.frames.length; i++) {
+    const frame = img.anim.frames[i];
+    const fw = frame.width || canvasW;
+    const fh = frame.height || canvasH;
+    const ox = frame.x * 2 + fw <= canvasW ? frame.x * 2 : frame.x + fw <= canvasW ? frame.x : 0;
+    const oy = frame.y * 2 + fh <= canvasH ? frame.y * 2 : frame.y + fh <= canvasH ? frame.y : 0;
+
+    const framePath = path.join(frameDir, `frame_${String(i).padStart(4, '0')}.webp`);
+    const rawBuf = await img._demuxFrame(undefined, frame);
+
+    const isSubFrame = fw !== canvasW || fh !== canvasH || ox !== 0 || oy !== 0;
+    if (!isSubFrame) {
+      fs.writeFileSync(framePath, rawBuf);
+    } else {
+      const patchPath = path.join(frameDir, `patch_${String(i).padStart(4, '0')}.webp`);
+      fs.writeFileSync(patchPath, rawBuf);
+
+      if (prevFullFramePath && !frame.dispose) {
+        const overlayAction = frame.blend === false ? 'format=auto' : 'format=auto';
+        await runFfmpeg([
+          '-y',
+          '-i', prevFullFramePath,
+          '-i', patchPath,
+          '-filter_complex', `[0:v][1:v]overlay=${ox}:${oy}:${overlayAction}`,
+          '-frames:v', '1',
+          '-vcodec', 'libwebp',
+          '-lossless', '1',
+          framePath,
+        ]);
+      } else {
+        await runFfmpeg([
+          '-y',
+          '-f', 'lavfi',
+          '-i', `color=c=black@0.0:s=${canvasW}x${canvasH}:d=0.04,format=rgba`,
+          '-i', patchPath,
+          '-filter_complex', `[0:v][1:v]overlay=${ox}:${oy}:format=auto`,
+          '-frames:v', '1',
+          '-vcodec', 'libwebp',
+          '-lossless', '1',
+          framePath,
+        ]);
+      }
+      safeUnlink(patchPath);
+    }
+
+    prevFullFramePath = frame.dispose ? null : framePath;
+    const delaySec = Math.max(0.02, (Number(frame.delay) || 66) / 1000);
+    concatLines.push(`file '${framePath}'`);
+    concatLines.push(`duration ${delaySec.toFixed(4)}`);
+  }
+
+  const lastFramePath = path.join(
+    frameDir,
+    `frame_${String(img.anim.frames.length - 1).padStart(4, '0')}.webp`
+  );
+  concatLines.push(`file '${lastFramePath}'`);
+
+  const concatPath = path.join(frameDir, 'list.ffconcat');
+  fs.writeFileSync(concatPath, concatLines.join('\n'));
+
+  return { concatPath, frameDir };
 }
 
 async function imageToWebp(inputPath, options = {}) {
@@ -282,7 +393,7 @@ async function imageToWebp(inputPath, options = {}) {
   }
 }
 
-async function videoToWebp(inputPath, fps = 15, duration = 8, options = {}) {
+async function videoToWebp(inputPath, fps = 15, duration = 8, options = {}, qscale = 75) {
   const aspect = options.aspect || '1:1';
   const outPath = tmpFile('webp');
   const wm = normalizeWatermark(options);
@@ -290,7 +401,11 @@ async function videoToWebp(inputPath, fps = 15, duration = 8, options = {}) {
 
   let tempWmPath = null;
   try {
-    const args = ['-y', '-i', inputPath];
+    const args = ['-y'];
+    if (options.isConcat || inputPath.endsWith('.ffconcat')) {
+      args.push('-f', 'concat', '-safe', '0');
+    }
+    args.push('-i', inputPath);
 
     if (!wm) {
       args.push(
@@ -300,7 +415,7 @@ async function videoToWebp(inputPath, fps = 15, duration = 8, options = {}) {
         '-preset', 'default',
         '-an',
         '-t', String(duration),
-        '-qscale', '75',
+        '-qscale', String(qscale),
         outPath
       );
     } else if (wm.type === 'text') {
@@ -313,7 +428,7 @@ async function videoToWebp(inputPath, fps = 15, duration = 8, options = {}) {
         '-preset', 'default',
         '-an',
         '-t', String(duration),
-        '-qscale', '75',
+        '-qscale', String(qscale),
         outPath
       );
     } else if (wm.type === 'image') {
@@ -339,7 +454,7 @@ async function videoToWebp(inputPath, fps = 15, duration = 8, options = {}) {
         '-preset', 'default',
         '-an',
         '-t', String(duration),
-        '-qscale', '75',
+        '-qscale', String(qscale),
         outPath
       );
     }
@@ -351,18 +466,49 @@ async function videoToWebp(inputPath, fps = 15, duration = 8, options = {}) {
   }
 }
 
-// Step down FPS and duration across tiers until animated WebP fits under 500 KB.
+// Step down FPS, duration, and quality across tiers until animated WebP fits under 500 KB.
 async function makeAnimatedWebp(inputPath, options = {}) {
   let outPath = null;
   for (let i = 0; i < ANIMATED_TIERS.length; i++) {
-    const { fps, duration } = ANIMATED_TIERS[i];
+    const { fps, duration, qscale } = ANIMATED_TIERS[i];
     if (outPath) safeUnlink(outPath);
-    outPath = await videoToWebp(inputPath, fps, duration, options);
+    outPath = await videoToWebp(inputPath, fps, duration, options, qscale || 75);
     if (fs.existsSync(outPath) && fs.statSync(outPath).size <= MAX_ANIMATED_BYTES) {
       break;
     }
   }
   return outPath;
+}
+
+function detectBufferMime(mediaBuffer, fallbackMime = 'image/jpeg') {
+  if (Buffer.isBuffer(mediaBuffer) && mediaBuffer.length >= 12) {
+    if (mediaBuffer[0] === 0xff && mediaBuffer[1] === 0xd8) return 'image/jpeg';
+    if (
+      mediaBuffer[0] === 0x89 &&
+      mediaBuffer[1] === 0x50 &&
+      mediaBuffer[2] === 0x4e &&
+      mediaBuffer[3] === 0x47
+    ) {
+      return 'image/png';
+    }
+    if (
+      mediaBuffer.slice(0, 4).toString('ascii') === 'RIFF' &&
+      mediaBuffer.slice(8, 12).toString('ascii') === 'WEBP'
+    ) {
+      return 'image/webp';
+    }
+    if (mediaBuffer.slice(0, 3).toString('ascii') === 'GIF') return 'image/gif';
+    if (mediaBuffer.slice(4, 8).toString('ascii') === 'ftyp') return 'video/mp4';
+    if (
+      mediaBuffer[0] === 0x1a &&
+      mediaBuffer[1] === 0x45 &&
+      mediaBuffer[2] === 0xdf &&
+      mediaBuffer[3] === 0xa3
+    ) {
+      return 'video/webm';
+    }
+  }
+  return fallbackMime || 'image/jpeg';
 }
 
 export async function makeSticker(mediaBuffer, mime = 'image/jpeg', metadata = {}) {
@@ -375,31 +521,59 @@ export async function makeSticker(mediaBuffer, mime = 'image/jpeg', metadata = {
     mime = metadata.mimetype || metadata.mime || null;
   }
 
-  if (!mime || mime === 'image/jpeg') {
-    if (mediaBuffer.length > 8) {
-      if (mediaBuffer[0] === 0xff && mediaBuffer[1] === 0xd8) mime = 'image/jpeg';
-      else if (mediaBuffer[0] === 0x89 && mediaBuffer[1] === 0x50 && mediaBuffer[2] === 0x4e && mediaBuffer[3] === 0x47) mime = 'image/png';
-      else if (mediaBuffer.slice(0, 4).toString('ascii') === 'RIFF' && mediaBuffer.slice(8, 12).toString('ascii') === 'WEBP') mime = 'image/webp';
-      else if (mediaBuffer.slice(0, 3).toString('ascii') === 'GIF') mime = 'image/gif';
-      else if (mediaBuffer.slice(4, 8).toString('ascii') === 'ftyp') mime = 'video/mp4';
-    }
-  }
-
-  mime = mime || 'image/jpeg';
-  const isAnimated = (mime && (mime.startsWith('video') || mime === 'image/gif')) || false;
+  mime = detectBufferMime(mediaBuffer, mime);
   const ext = (mime ? mime.split('/')[1] : 'bin') || 'bin';
   const inputTmp = tmpFile(ext);
   fs.writeFileSync(inputTmp, mediaBuffer);
 
   let webpTmp = null;
   let exifTmp = null;
+  let frameDir = null;
 
   try {
     const packName = metadata.pack || metadata.packname || 'Asaka-KiloGram';
     const author = metadata.author || 'Asaka';
     const emojis = metadata.emojis || metadata.categories || [];
+    const wm = normalizeWatermark(metadata);
 
-    if (isAnimated) {
+    if (mime === 'image/webp') {
+      const img = new webp.Image();
+      await img.load(inputTmp);
+      const isWebpAnimated = Boolean(
+        img.hasAnim && Array.isArray(img.anim?.frames) && img.anim.frames.length > 0
+      );
+
+      if (isWebpAnimated) {
+        const isOversized = mediaBuffer.length > MAX_ANIMATED_BYTES;
+        const needsResize =
+          Boolean(metadata.aspect) ||
+          (img.width && img.height && (img.width !== 512 || img.height !== 512));
+
+        // Fast path: if already a valid animated sticker without watermark or resize needed, update EXIF directly.
+        if (!wm && !isOversized && !needsResize) {
+          exifTmp = await writeExif(inputTmp, packName, author, emojis);
+          return fs.readFileSync(exifTmp);
+        }
+
+        const demuxed = await demuxAnimatedWebpToConcat(inputTmp);
+        frameDir = demuxed.frameDir;
+        webpTmp = await makeAnimatedWebp(demuxed.concatPath, {
+          ...metadata,
+          isConcat: true,
+        });
+      } else {
+        const needsResize =
+          Boolean(metadata.aspect) ||
+          (img.width && img.height && (img.width !== 512 || img.height !== 512));
+
+        if (!wm && !needsResize && mediaBuffer.length <= MAX_ANIMATED_BYTES) {
+          exifTmp = await writeExif(inputTmp, packName, author, emojis);
+          return fs.readFileSync(exifTmp);
+        }
+
+        webpTmp = await imageToWebp(inputTmp, metadata);
+      }
+    } else if (mime.startsWith('video') || mime === 'image/gif') {
       webpTmp = await makeAnimatedWebp(inputTmp, metadata);
     } else {
       webpTmp = await imageToWebp(inputTmp, metadata);
@@ -408,7 +582,7 @@ export async function makeSticker(mediaBuffer, mime = 'image/jpeg', metadata = {
     exifTmp = await writeExif(webpTmp, packName, author, emojis);
     return fs.readFileSync(exifTmp);
   } finally {
-    safeUnlink(inputTmp, webpTmp, exifTmp);
+    safeUnlink(inputTmp, webpTmp, exifTmp, frameDir);
   }
 }
 
