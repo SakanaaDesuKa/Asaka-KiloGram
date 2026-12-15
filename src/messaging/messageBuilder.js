@@ -420,15 +420,12 @@ export class MessageBuilder {
 
   async sendSticker(sock, jid, src, opts = {}) {
     const stickerBuffer = await this.mediaProcessor.createSticker(src, opts);
-    return this._sendWithLimit(
-      sock,
-      jid,
-      {
-        sticker: stickerBuffer,
-        ...opts.contentOptions,
-      },
-      opts
-    );
+    const payload = {
+      sticker: stickerBuffer,
+      ...(opts.sound ? { sound: opts.sound } : {}),
+      ...opts.contentOptions,
+    };
+    return this._sendWithLimit(sock, jid, payload, opts);
   }
 
   async sendsticker(sock, jid, src, opts = {}) {

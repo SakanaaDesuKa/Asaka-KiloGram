@@ -3,6 +3,7 @@ import { spawn } from 'child_process';
 import fs from 'fs';
 import makeWASocket, {
   Browsers,
+  DEFAULT_CONNECTION_CONFIG,
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestWaWebVersion,
@@ -57,6 +58,9 @@ export class BaileysConnection extends EventEmitter {
     this.baileysLogLevel = options.baileysLogLevel || 'silent';
     this.pairingNumber = options.pairingNumber || null;
     this.authType = options.authType || 'qr';
+    this.authStrategy = options.authStrategy || 'multifile';
+    this.autoConnect = options.autoConnect === true;
+    this.baileysAutoReconnect = options.baileysAutoReconnect ?? false;
     this.browser = options.browser || Browsers.windows('Chrome');
 
     if (options.logger instanceof Logger) {
@@ -67,7 +71,10 @@ export class BaileysConnection extends EventEmitter {
       this.logger = new Logger({ silent: options.silent });
     }
 
-    this.authManager = options.authManager || new AuthManager({ logger: this.logger });
+    this.authManager = options.authManager || new AuthManager({
+      logger: this.logger,
+      authStrategy: this.authStrategy,
+    });
     this.connectionGuard = new ConnectionGuard({
       logger: this.logger,
       idleTimeoutMs: options.idleTimeoutMs || 240_000,
@@ -232,7 +239,8 @@ export class BaileysConnection extends EventEmitter {
     const pinoLogger = this.logger.createPino(this.baileysLogLevel);
     const { state, saveCreds, clearSession } = await this.authManager.initAuth(
       this.sessionName,
-      pinoLogger
+      pinoLogger,
+      { authStrategy: this.authStrategy }
     );
 
     this.authState = state;
@@ -256,7 +264,7 @@ export class BaileysConnection extends EventEmitter {
           const { version } = await fetchLatestBaileysVersion();
           waVersion = version;
         } catch {
-          waVersion = [2, 3000, 1047975898];
+          waVersion = DEFAULT_CONNECTION_CONFIG?.version || [2, 3000, 1058448691];
         }
       }
     }
@@ -266,22 +274,25 @@ export class BaileysConnection extends EventEmitter {
       logger: pinoLogger,
       auth: this.authState,
       browser: this.browser,
-      printQRInTerminal: false,
+      autoConnect: this.autoConnect,
+      reconnect: this.baileysAutoReconnect,
       syncFullHistory: false,
       markOnlineOnConnect: true,
       fireInitQueries: true,
       generateHighQualityLinkPreview: true,
+      autoImportGroupHistory: this.options.autoImportGroupHistory ?? false,
       msgRetryCounterCache: this.msgRetryCounterCache,
       keepAliveIntervalMs: 25_000,
       connectTimeoutMs: 60_000,
       defaultQueryTimeoutMs: 60_000,
       retryRequestDelayMs: 350,
       maxMsgRetryCount: 5,
+      ...(this.options.recentMessageCache ? { recentMessageCache: this.options.recentMessageCache } : {}),
+      ...(this.options.noiseCertificateRoot ? { noiseCertificateRoot: this.options.noiseCertificateRoot } : {}),
 
+      // Baileys v7.2+ requires getMessage to match fromMe alongside remoteJid and id.
       getMessage: async (key) => {
-        const cached = this.messageCache.get(key.id);
-        if (cached) return cached;
-        return undefined;
+        return this._getCachedMessage(key);
       },
 
       // Serve group metadata from cache to avoid live network fetches on every group send.
@@ -309,6 +320,10 @@ export class BaileysConnection extends EventEmitter {
     this.sock.extractViewOnce = extractViewOnce;
 
     this._bindEvents();
+
+    if (!this.autoConnect && typeof this.sock.connect === 'function') {
+      await this.sock.connect();
+    }
 
     this.connectionGuard.startWatchdog(
       () => {
@@ -421,7 +436,8 @@ export class BaileysConnection extends EventEmitter {
               enumerable: false,
             });
             if (msg?.key?.id) {
-              this.messageCache.set(msg.key.id, unwrapped || msg.message);
+              const storeKey = this._buildMessageCacheKey(msg.key);
+              this.messageCache.set(storeKey, unwrapped || msg.message);
               if (this.messageCache.size > 1000) {
                 const firstKey = this.messageCache.keys().next().value;
                 this.messageCache.delete(firstKey);
@@ -435,13 +451,27 @@ export class BaileysConnection extends EventEmitter {
 
     const eventsToForward = [
       'messages.update',
+      'messages.reaction',
+      'messages.delete',
       'message-receipt.update',
+      'messaging-history.set',
+      'messaging-history.status',
       'presence.update',
+      'chats.upsert',
       'chats.update',
+      'chats.delete',
       'contacts.update',
       'contacts.upsert',
+      'groups.upsert',
       'groups.update',
       'group-participants.update',
+      'group.join-request',
+      'group.member-tag.update',
+      'lid-mapping.update',
+      'agent.update',
+      'chat-assignment.update',
+      'settings.update',
+      'message-capping.update',
       'call',
     ];
     for (const evt of eventsToForward) {
@@ -543,7 +573,8 @@ export class BaileysConnection extends EventEmitter {
       const pinoLogger = this.logger.createPino(this.baileysLogLevel);
       const { state, saveCreds, clearSession } = await this.authManager.initAuth(
         this.sessionName,
-        pinoLogger
+        pinoLogger,
+        { authStrategy: this.authStrategy }
       );
       this.authState = state;
       this.saveCreds = saveCreds;
@@ -972,6 +1003,57 @@ export class BaileysConnection extends EventEmitter {
 
   async disappearingMessagesInChat(jid, timerSeconds) {
     return this.messageBuilder.disappearingMessagesInChat(this.sock, jid, timerSeconds);
+  }
+
+  _buildMessageCacheKey(key = {}) {
+    return `${key.remoteJid || ''}:${key.id || ''}:${key.fromMe ? 'me' : 'them'}`;
+  }
+
+  _getCachedMessage(key) {
+    if (!key?.id) return undefined;
+    return this.messageCache.get(this._buildMessageCacheKey(key));
+  }
+
+  getSocketStatus() {
+    if (typeof this.sock?.getStatus === 'function') {
+      return this.sock.getStatus();
+    }
+    return this.isConnected ? 'open' : 'close';
+  }
+
+  async getAgents() {
+    if (!this.sock?.getAgents) {
+      throw new Error('Socket WhatsApp belum terhubung.');
+    }
+    return this.sock.getAgents();
+  }
+
+  async getChatAssignment(jid) {
+    if (!this.sock?.getChatAssignment) {
+      throw new Error('Socket WhatsApp belum terhubung.');
+    }
+    return this.sock.getChatAssignment(normalizeJid(jid));
+  }
+
+  async getAssignedChats(agent) {
+    if (!this.sock?.getAssignedChats) {
+      throw new Error('Socket WhatsApp belum terhubung.');
+    }
+    return this.sock.getAssignedChats(agent);
+  }
+
+  async assignChat(jid, agent) {
+    if (!this.sock?.assignChat) {
+      throw new Error('Socket WhatsApp belum terhubung.');
+    }
+    return this.sock.assignChat(normalizeJid(jid), agent);
+  }
+
+  async unassignChat(jid) {
+    if (!this.sock?.unassignChat) {
+      throw new Error('Socket WhatsApp belum terhubung.');
+    }
+    return this.sock.unassignChat(normalizeJid(jid));
   }
 
   async rejectCall(callId, callFrom) {

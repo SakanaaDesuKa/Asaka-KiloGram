@@ -192,7 +192,7 @@ export class ConnectionGuard {
       };
     }
 
-    if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
+    if (statusCode === DisconnectReason.loggedOut || statusCode === 401 || statusCode === 516) {
       // Initial pairing handshake may emit temporary 401 before companion session completes.
       // Only treat 401 as permanent logout if previously connected or repeated beyond threshold.
       if (!wasConnected || isPairingAuth) {
@@ -219,7 +219,6 @@ export class ConnectionGuard {
     const isStreamConflict =
       statusCode === DisconnectReason.connectionReplaced ||
       statusCode === 440 ||
-      /conflict/i.test(errorMsg) ||
       /stream replaced/i.test(errorMsg);
 
     if (isStreamConflict) {
@@ -255,7 +254,7 @@ export class ConnectionGuard {
   }
 
   // Detach listeners before closing socket to prevent event leaks across reconnect cycles.
-  safelyEndSocket(sock, tag = 'SafeDisconnect') {
+  safelyEndSocket(sock, tag = 'SafeDisconnect', mode = 'destroy') {
     if (!sock) return;
 
     try {
@@ -264,8 +263,16 @@ export class ConnectionGuard {
         sock.ws.removeAllListeners('close');
       }
 
-      if (typeof sock.end === 'function') {
-        sock.end(new Error(tag));
+      const reasonErr = new Error(tag);
+      if (mode === 'disconnect' && typeof sock.disconnect === 'function') {
+        Promise.resolve(sock.disconnect(reasonErr)).catch(() => {});
+        return;
+      }
+
+      if (typeof sock.destroy === 'function') {
+        Promise.resolve(sock.destroy(reasonErr)).catch(() => {});
+      } else if (typeof sock.end === 'function') {
+        Promise.resolve(sock.end(reasonErr)).catch(() => {});
       }
 
       if (sock.ws && typeof sock.ws.close === 'function') {

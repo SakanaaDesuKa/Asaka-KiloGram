@@ -73,6 +73,9 @@ import {
   generateMessageID,
   fetchLatestWaWebVersion,
   fetchLatestBaileysVersion,
+  useSqliteAuthState,
+  migrateAuthState,
+  DEFAULT_CONNECTION_CONFIG,
 } from '@whiskeysockets/baileys';
 
 import {
@@ -185,6 +188,9 @@ export {
   generateMessageID,
   fetchLatestWaWebVersion,
   fetchLatestBaileysVersion,
+  useSqliteAuthState,
+  migrateAuthState,
+  DEFAULT_CONNECTION_CONFIG,
 };
 
 export default BaileysConnection;

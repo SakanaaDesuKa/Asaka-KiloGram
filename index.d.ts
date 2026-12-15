@@ -18,6 +18,12 @@ export interface ConnectionOptions {
   tmpCleanupMinutes?: number;
   tmpDir?: string;
   version?: [number, number, number];
+  authStrategy?: 'multifile' | 'sqlite';
+  autoConnect?: boolean;
+  baileysAutoReconnect?: boolean;
+  autoImportGroupHistory?: boolean;
+  recentMessageCache?: { maxMessages?: number; ttlMs?: number };
+  noiseCertificateRoot?: { publicKey: Uint8Array; serial?: number };
   customSocketConfig?: Record<string, any>;
 }
 
@@ -182,6 +188,7 @@ export interface StickerOptions {
   watermarkOpacity?: number;
   watermarkColor?: string;
   watermarkWidth?: number;
+  sound?: Buffer | { url: string | URL } | { stream: any };
   [key: string]: any;
 }
 
@@ -278,6 +285,12 @@ export declare class BaileysConnection extends EventEmitter {
   muteChat(jid: string, durationMs: number, lastMessages: any[]): Promise<any>;
   unmuteChat(jid: string, lastMessages: any[]): Promise<any>;
   disappearingMessagesInChat(jid: string, timerSeconds?: number): Promise<any>;
+  getSocketStatus(): string;
+  getAgents(): Promise<any[]>;
+  getChatAssignment(jid: string): Promise<any | undefined>;
+  getAssignedChats(agent: string | Record<string, any>): Promise<string[]>;
+  assignChat(jid: string, agent: string | Record<string, any>): Promise<void>;
+  unassignChat(jid: string): Promise<void>;
   rejectCall(callId: string, callFrom: string): Promise<any>;
 }
 
@@ -310,7 +323,8 @@ export declare function formatDuration(seconds: number): string;
 
 export declare class AuthManager {
   constructor(options?: Record<string, any>);
-  initAuth(sessionName?: string, pinoLogger?: any): Promise<any>;
+  initAuth(sessionName?: string, pinoLogger?: any, options?: { authStrategy?: 'multifile' | 'sqlite' }): Promise<any>;
+  migrateToSqlite(sessionName?: string, targetDbPath?: string): Promise<any>;
   clearSession(sessionPath: string): void;
 }
 
