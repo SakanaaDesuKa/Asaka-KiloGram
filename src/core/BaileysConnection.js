@@ -256,7 +256,10 @@ export class BaileysConnection extends EventEmitter {
     let waVersion = this.options.version || null;
     if (!waVersion) {
       try {
-        const { version, isLatest } = await fetchLatestWaWebVersion();
+        const { version, isLatest } = await Promise.race([
+          fetchLatestWaWebVersion(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('WA Web version timeout')), 8000)),
+        ]);
         waVersion = version;
         this.logger.debug('NET', `WhatsApp Web version: v${version.join('.')} (isLatest: ${isLatest})`);
       } catch {
@@ -322,7 +325,11 @@ export class BaileysConnection extends EventEmitter {
     this._bindEvents();
 
     if (!this.autoConnect && typeof this.sock.connect === 'function') {
-      await this.sock.connect();
+      this.sock.connect().catch((err) => {
+        if (!this.isManualDisconnect) {
+          this.logger.debug('NET', `Socket connect lifecycle ended: ${err?.message || err}`);
+        }
+      });
     }
 
     this.connectionGuard.startWatchdog(
@@ -352,13 +359,19 @@ export class BaileysConnection extends EventEmitter {
   async _requestPairingCodeWithRetry(maxAttempts = 4, delayMs = 3000) {
     if (this.authState?.creds?.registered) return null;
 
+    const isWsOpen = () => Boolean(
+      this.sock?.ws?.isOpen ||
+      this.sock?.ws?.socket?.readyState === 1 ||
+      this.sock?.ws?.readyState === 1
+    );
+
     const waitForWs = async (timeoutMs = 12000) => {
       const start = Date.now();
       while (Date.now() - start < timeoutMs) {
-        if (this.sock?.ws?.readyState === 1) return true;
-        await new Promise((r) => setTimeout(r, 400));
+        if (isWsOpen()) return true;
+        await new Promise((r) => setTimeout(r, 300));
       }
-      return Boolean(this.sock?.ws?.readyState === 1);
+      return isWsOpen();
     };
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
