@@ -5,8 +5,8 @@
 **Framework WhatsApp Multi-Device berbasis `@whiskeysockets/baileys` v7**  
 Dirancang untuk stabilitas jangka panjang di lingkungan **Termux (Android)**, **Linux VPS**, **Pterodactyl Panel**, dan **Docker**.
 
-[![Version](https://img.shields.io/badge/version-3.1.0-0f172a?style=flat-square&labelColor=1e293b)](package.json)
-[![Engine](https://img.shields.io/badge/baileys-v7.0.0--rc14-0284c7?style=flat-square&labelColor=1e293b)](https://github.com/WhiskeySockets/Baileys)
+[![Version](https://img.shields.io/badge/version-3.2.0-0f172a?style=flat-square&labelColor=1e293b)](package.json)
+[![Engine](https://img.shields.io/badge/baileys-v7.2.2-0284c7?style=flat-square&labelColor=1e293b)](https://github.com/WhiskeySockets/Baileys)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square&labelColor=1e293b)](https://nodejs.org)
 [![Platform](https://img.shields.io/badge/platform-Termux%20%7C%20Linux%20%7C%20Docker-4f46e5?style=flat-square&labelColor=1e293b)](#arsitektur--catatan-teknis)
 [![License](https://img.shields.io/badge/license-MIT%20(Asaka)-d97706?style=flat-square&labelColor=1e293b)](LICENSE)
@@ -69,6 +69,8 @@ import { BaileysConnection } from 'asaka-kilogram';
 
 const client = new BaileysConnection({
   sessionName: 'session',
+  authStrategy: 'multifile',     // 'multifile' (default, Termux-ready) atau 'sqlite' (butuh better-sqlite3)
+  autoConnect: false,            // Default: false (event listener terpasang sebelum sock.connect())
   autoCleanTmp: true,            // Default: true (bisa diubah ke false)
   tmpCleanupIntervalMs: 600_000, // Default: 10 menit (600.000 ms), atau gunakan tmpCleanupMinutes: 10
 });
@@ -296,6 +298,13 @@ const stickerBuffer = await makeSticker(mediaBuffer, 'image/png', {
   watermarkText: 'Asaka',
 });
 
+// Stiker dengan suara (Baileys v7.2.2+, format Ogg Opus / MP4 / M4A, maks. 1 MB & 30 detik)
+await client.sendSticker(jid, './gambar.jpg', {
+  pack: 'Asaka Collection',
+  author: 'Asaka',
+  sound: { url: './efek_suara.ogg' },
+});
+
 // Kirim daftar stiker secara berurutan dengan jeda aman
 await client.sendPackSticker(jid, ['./stiker1.webp', './stiker2.webp']);
 ```
@@ -477,6 +486,7 @@ await client.acceptGroupInvite('https://chat.whatsapp.com/xxxx');
 | | `connectWithQR(opts)` | Autentikasi sesi menggunakan QR Code di terminal |
 | | `disconnect(reason)` | Menutup koneksi soket dan melepaskan *wake-lock* |
 | | `getSocket()` | Mengambil instance `WASocket` Baileys aktif |
+| | `getSocketStatus()` | Mengecek status siklus hidup soket Baileys aktif |
 | **Wrapper & ViewOnce** | `unwrapMessage(m)` | Membuka bungkusan `ephemeralMessage`, `viewOnceMessage`, `viewOnceMessageV2` |
 | | `parseMessage(m)` | Mengekstrak tipe, teks, flag `isViewOnce`/`isEphemeral`, dan *quoted* |
 | | `extractViewOnce(m)` | Mengekstrak struktur pesan *View Once* dari pesan utama atau *quoted* |
@@ -516,6 +526,9 @@ await client.acceptGroupInvite('https://chat.whatsapp.com/xxxx');
 | | `unarchiveChat(jid, lastMsgs)` | Membuka arsip obrolan |
 | | `blockUser(jid)` / `unblockUser(jid)` | Memblokir atau membuka blokir pengguna |
 | | `fetchPrivacySettings()` | Mengambil konfigurasi privasi akun |
+| **Chat Assignment** | `getAgents()` / `getAssignedChats(agent)` | Mengambil daftar agen WhatsApp Business dan chat yang ditugaskan |
+| | `getChatAssignment(jid)` | Melihat agen yang menangani suatu chat |
+| | `assignChat(jid, agent)` / `unassignChat(jid)` | Menugaskan atau melepas penugasan chat ke agen |
 | **Identitas** | `extractSender(m)` / `resolveSender(m)` | Mengekstrak dan meresolusi identitas pengirim pesan |
 | | `convertPn(pnJidOrNumber)` | Mengonversi nomor telepon ke JID LID |
 | | `convertLid(lidJid)` | Mengonversi JID LID ke nomor telepon |
@@ -532,7 +545,7 @@ await client.acceptGroupInvite('https://chat.whatsapp.com/xxxx');
 
 ## Arsitektur & Catatan Teknis
 
-- **Inti Baileys v7**: Menggunakan `@whiskeysockets/baileys` versi `7.0.0-rc14` yang telah menutup celah keamanan `CVE-2026-48063`.
+- **Inti Baileys v7.2**: Menggunakan `@whiskeysockets/baileys` versi `^7.2.2` dengan *lifecycle* koneksi `autoConnect: false` (`sock.connect()` / `sock.destroy()`), pencocokan `fromMe` pada `getMessage`, serta dukungan opsional `useSqliteAuthState` dan `migrateAuthState`.
 - **Integrasi Termux Wake-Lock**: Saat mendeteksi lingkungan Android Termux, library secara otomatis menjalankan `termux-wake-lock` dan mengirim *presence heartbeat* berkala agar proses tidak dihentikan oleh *Android Doze* atau *carrier NAT timeout*.
 - **Tanpa Kompilasi Native (`node-gyp`)**: Seluruh pemrosesan media (stiker, kompresi foto/video, konversi H.265/H.264, dan pembacaan metadata) berbasis FFmpeg/FFprobe sistem sehingga berjalan stabil di arsitektur ARM64 (Termux) maupun x86_64.
 - **Penanganan Pairing Handshake 401**: Membedakan penutupan soket sementara (kode `401` saat sinkronisasi awal *companion device*) dari pencabutan sesi permanen, sehingga kredensial yang baru dibuat tidak terhapus secara keliru.
